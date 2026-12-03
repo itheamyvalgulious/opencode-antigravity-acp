@@ -35,7 +35,11 @@ const MODE_OPTIONS: ReadonlyArray<{
   readonly label: string
   readonly detail: string
 }> = [
-  { id: "auto", label: "Auto", detail: "Approves edits and shell commands automatically." },
+  {
+    id: "auto",
+    label: "Auto",
+    detail: "Skips all permission prompts (--dangerously-skip-permissions).",
+  },
   {
     id: "accept-edits",
     label: "Accept edits",
@@ -335,6 +339,20 @@ interface AcpRpcClient {
     },
     options?: RpcCallOptions,
   ): Promise<AcpSessionState>
+  setAccount(
+    input: {
+      readonly sessionID?: string
+      readonly account: string
+    },
+    options?: RpcCallOptions,
+  ): Promise<AcpSessionState>
+  setAgent(
+    input: {
+      readonly sessionID?: string
+      readonly agent: string
+    },
+    options?: RpcCallOptions,
+  ): Promise<AcpSessionState>
   resetSession(input: { readonly sessionID: string }, options?: RpcCallOptions): Promise<AcpSessionState>
   warmSession(input: { readonly sessionID?: string }, options?: RpcCallOptions): Promise<AcpSessionState>
   reloadModels(
@@ -520,6 +538,8 @@ export default Plugin.define({
       const uid = createUniqueId()
       const [modeSaving, setModeSaving] = createSignal<AcpMode | null>(null)
       const [codeModeSaving, setCodeModeSaving] = createSignal(false)
+      const [accountSaving, setAccountSaving] = createSignal<string | null>(null)
+      const [agentSaving, setAgentSaving] = createSignal<string | null>(null)
       const [reloading, setReloading] = createSignal(false)
       const [actionError, setActionError] = createSignal<string | null>(null)
       const [now, setNow] = createSignal(Date.now())
@@ -645,6 +665,56 @@ export default Plugin.define({
           setActionError(fmtErr(err))
         } finally {
           setCodeModeSaving(false)
+        }
+      }
+
+      const selectAccount = async (account: string) => {
+        if (accountSaving() || state()?.account === account) return
+        const sid = sessionID()
+        const dir = directory()
+        setActionError(null)
+        setAccountSaving(account)
+        const gen = nextGen(sid)
+        try {
+          const next = await getRpc().setAccount(
+            { sessionID: sid, account },
+            buildOpts(dir),
+          )
+          updateSessionState(sid, next, gen)
+          ctx.toast.show({
+            title: "Antigravity account switched",
+            description: `Now using ${next.account}`,
+            variant: "success",
+          })
+        } catch (err) {
+          setActionError(fmtErr(err))
+        } finally {
+          setAccountSaving(null)
+        }
+      }
+
+      const selectAgent = async (agent: string) => {
+        if (agentSaving() || (state()?.agent ?? "none") === agent) return
+        const sid = sessionID()
+        const dir = directory()
+        setActionError(null)
+        setAgentSaving(agent)
+        const gen = nextGen(sid)
+        try {
+          const next = await getRpc().setAgent(
+            { sessionID: sid, agent },
+            buildOpts(dir),
+          )
+          updateSessionState(sid, next, gen)
+          ctx.toast.show({
+            title: "Antigravity agent switched",
+            description: next.agent ? `Now using ${next.agent}` : "Using agy's default (no --agent flag)",
+            variant: "success",
+          })
+        } catch (err) {
+          setActionError(fmtErr(err))
+        } finally {
+          setAgentSaving(null)
         }
       }
 
@@ -783,6 +853,80 @@ export default Plugin.define({
             </p>
           </div>
 
+          <Show when={(state()?.availableAccounts?.length ?? 0) > 1}>
+            <div class="agy-sec">
+              <div class="agy-sec-head">
+                <span class="agy-sec-title">Account (agym)</span>
+                <span class="agy-sec-badge">{state()?.account ?? "ithea"}</span>
+              </div>
+              <div role="group" class="agy-bridge-seg">
+                <For each={state()?.availableAccounts ?? []}>
+                  {(acct) => {
+                    const active = () => state()?.account === acct
+                    const busy = () => accountSaving() === acct
+                    return (
+                      <button
+                        type="button"
+                        class="agy-bridge-btn"
+                        aria-pressed={active()}
+                        disabled={Boolean(accountSaving())}
+                        onClick={() => void selectAccount(acct)}
+                      >
+                        <Show when={busy()}>
+                          <ctx.ui.Loader size="small" />
+                        </Show>
+                        <span>{acct}</span>
+                      </button>
+                    )
+                  }}
+                </For>
+              </div>
+            </div>
+          </Show>
+
+          <Show when={(state()?.availableAgents?.length ?? 0) > 0}>
+            <div class="agy-sec">
+              <div class="agy-sec-head">
+                <span class="agy-sec-title">Agent</span>
+                <span class="agy-sec-badge">{state()?.agent ?? "none"}</span>
+              </div>
+              <div role="group" class="agy-bridge-seg">
+                <button
+                  type="button"
+                  class="agy-bridge-btn"
+                  aria-pressed={!state()?.agent}
+                  disabled={Boolean(agentSaving())}
+                  onClick={() => void selectAgent("none")}
+                >
+                  <Show when={agentSaving() === "none"}>
+                    <ctx.ui.Loader size="small" />
+                  </Show>
+                  <span>none</span>
+                </button>
+                <For each={state()?.availableAgents ?? []}>
+                  {(agent) => {
+                    const active = () => state()?.agent === agent
+                    const busy = () => agentSaving() === agent
+                    return (
+                      <button
+                        type="button"
+                        class="agy-bridge-btn"
+                        aria-pressed={active()}
+                        disabled={Boolean(agentSaving())}
+                        onClick={() => void selectAgent(agent)}
+                      >
+                        <Show when={busy()}>
+                          <ctx.ui.Loader size="small" />
+                        </Show>
+                        <span>{agent}</span>
+                      </button>
+                    )
+                  }}
+                </For>
+              </div>
+            </div>
+          </Show>
+
           <div class="agy-actions">
             <ctx.ui.Button
               size="small"
@@ -897,6 +1041,55 @@ export default Plugin.define({
             description: `${res.modelCount} models available`,
             variant: "success",
           })
+        },
+      }),
+    )
+
+    ctx.add(
+      Command,
+      (): Command => ({
+        id: "agent",
+        title: "Antigravity ACP: Switch Agent",
+        section: "model",
+        slash: { name: "agy-agent", arguments: true },
+        run: async (arg) => {
+          const target = currentSessionTarget()
+          if (!target) return
+          const trimmed = (arg ?? "").trim()
+          try {
+            if (!trimmed) {
+              const state = await getRpc().getState(
+                { sessionID: target.sessionID },
+                buildOpts(target.directory),
+              )
+              const current = state.agent ?? "none (no --agent flag)"
+              const available = [...(state.availableAgents ?? []), "none"].join(", ")
+              ctx.toast.show({
+                title: `Antigravity agent: ${current}`,
+                description: `Available: ${available}. Use /agy-agent <name|none>.`,
+              })
+              return
+            }
+            const gen = nextGen(target.sessionID)
+            const next = await getRpc().setAgent(
+              { sessionID: target.sessionID, agent: trimmed },
+              buildOpts(target.directory),
+            )
+            updateSessionState(target.sessionID, next, gen)
+            ctx.toast.show({
+              title: "Antigravity agent switched",
+              description: next.agent
+                ? `Now using ${next.agent}`
+                : "Using agy's default (no --agent flag)",
+              variant: "success",
+            })
+          } catch (err) {
+            ctx.toast.show({
+              title: "Antigravity agent switch failed",
+              description: fmtErr(err),
+              variant: "error",
+            })
+          }
         },
       }),
     )

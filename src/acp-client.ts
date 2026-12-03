@@ -257,6 +257,28 @@ function cleanDisplayName(raw: string | undefined, fallback: string): string {
   return (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback
 }
 
+/**
+ * ACP sometimes reports a known base model without its thinking variants (for
+ * example after a restart or when `thought_level` config options are absent).
+ * Keep the variants we already know from a baseline catalog instead of letting
+ * the live catalog silently strip `low`/`medium`/`high`/`xhigh` targets.
+ */
+export function mergeCatalogPreservingVariants(
+  incoming: readonly AcpDiscoveredModel[],
+  baseline: readonly AcpDiscoveredModel[],
+): AcpDiscoveredModel[] {
+  return incoming.map((model) => {
+    if (model.variants.length > 0) return model
+    const known = baseline.find((candidate) => candidate.id === model.id)
+    if (!known || known.variants.length === 0) return model
+    return {
+      ...model,
+      variants: known.variants,
+      defaultAcpModelId: known.defaultAcpModelId || model.defaultAcpModelId,
+    }
+  })
+}
+
 export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredModel[] {
   const availableModels: Array<{ modelId: string; name?: string }> =
     sessionResult?.models?.availableModels ?? []
@@ -276,13 +298,34 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
   }
 
   if (baseList.length === 0) {
-    return availableModels.map((m) => ({
-      id: m.modelId,
-      name: cleanDisplayName(m.name, m.modelId),
-      family: m.modelId,
-      defaultAcpModelId: m.modelId,
-      variants: [],
-    }))
+    // No model config option. Collapse known FALLBACK families that appear in
+    // `availableModels` under their base id so variant-suffixed entries
+    // (`gemini-4-hydrogen-low`, ...) are parsed into variants exactly like the
+    // configOptions path instead of becoming separate variant-empty models.
+    const knownById = new Map(FALLBACK_MODELS.map((m) => [m.id, m]))
+    const knownBases = FALLBACK_MODELS.filter((m) => m.variants.length > 0)
+    const synthesized: Array<{ value: string; name: string }> = []
+    const seen = new Set<string>()
+    for (const m of availableModels) {
+      let baseId = knownById.has(m.modelId) ? m.modelId : undefined
+      if (!baseId) {
+        baseId = knownBases.find((known) => m.modelId.startsWith(`${known.id}-`))?.id
+      }
+      if (!baseId || seen.has(baseId)) continue
+      seen.add(baseId)
+      synthesized.push({ value: baseId, name: knownById.get(baseId)?.name ?? baseId })
+    }
+    if (synthesized.length === 0) {
+      const standalone = availableModels.map((m) => ({
+        id: m.modelId,
+        name: cleanDisplayName(m.name, m.modelId),
+        family: m.modelId,
+        defaultAcpModelId: m.modelId,
+        variants: [] as AcpDiscoveredModel["variants"],
+      }))
+      return mergeCatalogPreservingVariants(standalone, FALLBACK_MODELS)
+    }
+    baseList.push(...synthesized)
   }
 
   const availIds = new Set(availableModels.map((m) => m.modelId))
@@ -341,7 +384,7 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
     })
   }
 
-  return catalog
+  return mergeCatalogPreservingVariants(catalog, FALLBACK_MODELS)
 }
 
 export function resolveAcpModelTarget(
@@ -377,6 +420,8 @@ export function resolveAcpModelTarget(
 export interface AcpProcessOptions {
   readonly cwd: string
   readonly binaryPath?: string
+  readonly agent?: string
+  readonly account?: string
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
@@ -469,6 +514,166 @@ export function buildAgySpawnEnv(
   return env
 }
 
+export function getMainUsername(): string {
+  try {
+    return os.userInfo().username || "ithea"
+  } catch {
+    return process.env.USER || "ithea"
+  }
+}
+
+interface PasswdEntry {
+  readonly username: string
+  readonly homeDir: string
+}
+
+/**
+ * `/etc/passwd` is parsed for every account-aware GUI/state poll. Cache it so
+ * hot paths (`getState`, `context` hook, GUI polling) never pay a synchronous
+ * file read each time; the cache re-stats the file at most once per TTL and
+ * invalidates when its mtime/size changes (new agy account added).
+ */
+const PASSWD_CACHE_TTL_MS = 30_000
+let passwdCache:
+  | {
+      readonly mtimeMs: number
+      readonly size: number
+      readonly entries: PasswdEntry[]
+    }
+  | undefined
+let passwdCacheCheckedAt = 0
+
+function parsePasswdEntries(raw: string): PasswdEntry[] {
+  const entries: PasswdEntry[] = []
+  for (const line of raw.split("\n")) {
+    if (!line || line.startsWith("#")) continue
+    const parts = line.split(":")
+    if (parts.length >= 6 && parts[0] && parts[5]) {
+      entries.push({ username: parts[0], homeDir: parts[5] })
+    }
+  }
+  return entries
+}
+
+function readPasswdEntries(): PasswdEntry[] {
+  if (process.platform === "win32") return []
+  const now = Date.now()
+  if (passwdCache && now - passwdCacheCheckedAt < PASSWD_CACHE_TTL_MS) {
+    return passwdCache.entries
+  }
+  try {
+    const stat = fs.statSync("/etc/passwd")
+    if (passwdCache && stat.mtimeMs === passwdCache.mtimeMs && stat.size === passwdCache.size) {
+      passwdCacheCheckedAt = now
+      return passwdCache.entries
+    }
+    const entries = parsePasswdEntries(fs.readFileSync("/etc/passwd", "utf8"))
+    passwdCache = { mtimeMs: stat.mtimeMs, size: stat.size, entries }
+    passwdCacheCheckedAt = now
+    return entries
+  } catch {
+    return passwdCache?.entries ?? []
+  }
+}
+
+export function listAgymAccounts(): string[] {
+  const main = getMainUsername()
+  const entries = readPasswdEntries()
+  const secondary = entries
+    .map((e) => e.username)
+    .filter((u) => /^agy\d+$/.test(u) && u !== main)
+    .sort((a, b) => Number(a.slice(3)) - Number(b.slice(3)))
+  return [main, ...secondary]
+}
+
+export function resolveAgymAccount(raw: string, mainUser = getMainUsername()): string {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed === "0" || trimmed === "main" || trimmed === "default" || trimmed === mainUser) {
+    return mainUser
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return `agy${trimmed}`
+  }
+  if (!/^[a-z_][a-z0-9_-]*$/.test(trimmed)) {
+    throw new Error(`Invalid account name: "${raw}"`)
+  }
+  return trimmed
+}
+
+export function resolveAgyBinaryForAccount(
+  account: string | undefined,
+  binaryPath?: string,
+): { readonly command: string; readonly prefixArgs: string[]; readonly useSudo: boolean } {
+  const main = getMainUsername()
+  if (!account || account === main) {
+    return {
+      command: binaryPath ?? resolveAgyBinary(),
+      prefixArgs: [],
+      useSudo: false,
+    }
+  }
+  const entry = readPasswdEntries().find((e) => e.username === account)
+  const homeDir = entry?.homeDir ?? path.join("/home", account)
+  const agyBin = path.join(homeDir, ".local", "bin", "agy")
+  return {
+    command: "sudo",
+    prefixArgs: ["-n", "-H", "-u", account, agyBin],
+    useSudo: true,
+  }
+}
+
+/**
+ * Lists the agents `agy` knows about by running `agy agent` (one name per
+ * line). Falls back to `["director"]` when the command is missing or fails so
+ * callers always have a usable validation set.
+ */
+export function listAgents(account?: string): Promise<string[]> {
+  const target = resolveAgyBinaryForAccount(account)
+  return new Promise((resolve) => {
+    execFile(
+      target.command,
+      [...target.prefixArgs, "agent"],
+      // `sudo` must keep its env_reset (see AcpProcess); direct spawns get the
+      // scrubbed OAuth env just like `agy acp`.
+      { timeout: 10_000, env: target.useSudo ? undefined : buildAgySpawnEnv() },
+      (err, stdout) => {
+        if (err) {
+          resolve(["director"])
+          return
+        }
+        const agents = stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+        resolve(agents.length > 0 ? agents : ["director"])
+      },
+    )
+  })
+}
+
+export function probeAgymAccount(account: string): Promise<{ readonly ok: boolean; readonly error?: string }> {
+  const main = getMainUsername()
+  if (!account || account === main) {
+    return Promise.resolve({ ok: true })
+  }
+  const target = resolveAgyBinaryForAccount(account)
+  return new Promise((resolve) => {
+    execFile(
+      target.command,
+      [...target.prefixArgs, "--version"],
+      { timeout: 10_000 },
+      (err, _stdout, stderr) => {
+        if (!err) {
+          resolve({ ok: true })
+          return
+        }
+        const detail = (stderr || err.message || String(err)).trim()
+        resolve({ ok: false, error: detail })
+      },
+    )
+  })
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -483,6 +688,9 @@ export class AcpProcess {
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = ["acp", "--stdio", "--process-per-session"]
+    if (options.agent) {
+      args.push("--agent", options.agent)
+    }
     if (options.dangerouslySkipPermissions) {
       args.push("--dangerously-skip-permissions")
     }
@@ -490,13 +698,17 @@ export class AcpProcess {
       if (dir) args.push("--add-dir", dir)
     }
 
-    const binary = options.binaryPath ?? resolveAgyBinary()
-    this.binary = binary
-    this.proc = spawn(binary, args, {
+    const target = resolveAgyBinaryForAccount(options.account, options.binaryPath)
+    this.binary = target.useSudo
+      ? target.prefixArgs[target.prefixArgs.length - 1] ?? "agy"
+      : target.command
+    this.proc = spawn(target.command, [...target.prefixArgs, ...args], {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildAgySpawnEnv(),
-      detached: process.platform !== "win32",
+      // When spawning via `sudo`, preserve sudo env_reset so sudoers matches
+      // the exact agy binary without env(1) wrapping.
+      env: target.useSudo ? undefined : buildAgySpawnEnv(),
+      detached: process.platform !== "win32" && !target.useSudo,
     })
 
     this.proc.stdin.on("error", (err) => {
@@ -540,7 +752,7 @@ export class AcpProcess {
     this.proc.on("error", (err) => {
       this.closed = true
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        this.failAllPending(new AgyNotFoundError(binary))
+        this.failAllPending(new AgyNotFoundError(this.binary))
         return
       }
       this.failAllPending(err)
@@ -1000,9 +1212,9 @@ export class AcpProcess {
 
 export async function discoverAcpModels(
   cwd: string,
-  options?: { readonly binaryPath?: string },
+  options?: { readonly binaryPath?: string; readonly account?: string },
 ): Promise<readonly AcpDiscoveredModel[]> {
-  const proc = new AcpProcess({ cwd, binaryPath: options?.binaryPath })
+  const proc = new AcpProcess({ cwd, binaryPath: options?.binaryPath, account: options?.account })
   try {
     await proc.initialize()
     const sess = await proc.newSession({ cwd, mcpServers: [] })

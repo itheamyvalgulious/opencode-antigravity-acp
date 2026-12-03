@@ -6,6 +6,10 @@ export interface AcpSessionState {
   readonly sessionID: string
   readonly mode: AcpMode
   readonly codeModeEnabled: boolean
+  readonly account: string
+  readonly availableAccounts: readonly string[]
+  readonly agent: string | null
+  readonly availableAgents: readonly string[]
   readonly starting: boolean
   readonly acpSessionId: string | null
   readonly connected: boolean
@@ -31,6 +35,10 @@ const stateSchema = {
     sessionID: { type: "string" },
     mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
     codeModeEnabled: { type: "boolean" },
+    account: { type: "string" },
+    availableAccounts: { type: "array", items: { type: "string" } },
+    agent: { anyOf: [{ type: "string" }, { type: "null" }] },
+    availableAgents: { type: "array", items: { type: "string" } },
     starting: { type: "boolean" },
     acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
     connected: { type: "boolean" },
@@ -44,6 +52,10 @@ const stateSchema = {
     "sessionID",
     "mode",
     "codeModeEnabled",
+    "account",
+    "availableAccounts",
+    "agent",
+    "availableAgents",
     "starting",
     "acpSessionId",
     "connected",
@@ -83,6 +95,30 @@ export const AcpRpc = Rpc.define({
           codeModeEnabled: { type: "boolean" },
         },
         required: ["sessionID", "codeModeEnabled"],
+        additionalProperties: false,
+      },
+      output: stateSchema,
+    },
+    setAccount: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          account: { type: "string" },
+        },
+        required: ["account"],
+        additionalProperties: false,
+      },
+      output: stateSchema,
+    },
+    setAgent: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          agent: { type: "string" },
+        },
+        required: ["agent"],
         additionalProperties: false,
       },
       output: stateSchema,

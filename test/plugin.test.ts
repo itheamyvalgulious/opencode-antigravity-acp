@@ -1,16 +1,22 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
+import acpPlugin from "../src/index.js"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildAgySpawnEnv,
   buildModelCatalog,
   discoverAcpModels,
+  getMainUsername,
+  mergeCatalogPreservingVariants,
   resolveAcpAuthMethod,
+  resolveAgymAccount,
   resolveAgyBinary,
+  resolveAgyBinaryForAccount,
   type AcpDiscoveredModel,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
@@ -52,6 +58,7 @@ function makeMockCtx(initialStorage?: Record<string, unknown>) {
     permission: {
       assert: () => Effect.void,
     },
+    __store: store,
   } as any
 }
 
@@ -146,6 +153,90 @@ describe("McpRelayServer", () => {
     const stopP = relay.stop()
     await Promise.allSettled([startP, stopP])
     expect(() => relay.urlForSession("s1")).toThrow(/McpRelayServer has not started/)
+  })
+
+  const stableHandlers = {
+    getTools: () => [],
+    callTool: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+  }
+
+  test("reuses a preferred port and token across start/stop/start", async () => {
+    const token = "t".repeat(48)
+    const first = new McpRelayServer(stableHandlers, { token })
+    await first.start()
+    const port = first.getPort()
+    expect(port).toBeGreaterThan(0)
+    expect(first.token).toBe(token)
+    expect(first.urlForSession("s1")).toBe(`http://127.0.0.1:${port}/mcp/s1`)
+    await first.stop()
+
+    const second = new McpRelayServer(stableHandlers, { preferredPort: port, token })
+    await second.start()
+    expect(second.getPort()).toBe(port)
+    expect(second.token).toBe(token)
+    await second.stop()
+  })
+
+  test("falls back to an ephemeral port when the preferred port is already in use", async () => {
+    const blocker = new McpRelayServer(stableHandlers, { token: "b".repeat(48) })
+    await blocker.start()
+    const blockedPort = blocker.getPort()
+    const relay = new McpRelayServer(stableHandlers, {
+      preferredPort: blockedPort,
+      token: "c".repeat(48),
+    })
+    await relay.start()
+    expect(relay.getPort()).toBeGreaterThan(0)
+    expect(relay.getPort()).not.toBe(blockedPort)
+    expect(relay.token).toBe("c".repeat(48))
+    await relay.stop()
+    await blocker.stop()
+  })
+
+  test("tools/call rejects a name outside a non-empty session catalog", async () => {
+    const calls: string[] = []
+    const relay = new McpRelayServer({
+      getTools: () => [
+        {
+          name: "mcp_oc_execute",
+          description: "Run JS",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+      callTool: async (_sid, name) => {
+        calls.push(name)
+        return { content: [{ type: "text", text: "ok" }] }
+      },
+    })
+    await relay.start()
+    try {
+      const post = (name: string) =>
+        fetch(relay.urlForSession("s-catalog"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${relay.token}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: {} },
+          }),
+        })
+
+      const rejected = (await (await post("stale_tool")).json()) as any
+      expect(rejected.result.isError).toBe(true)
+      expect(rejected.result.content[0].text).toContain("stale_tool")
+      expect(rejected.result.content[0].text).toContain("not registered")
+      expect(calls).toHaveLength(0)
+
+      const accepted = (await (await post("mcp_oc_execute")).json()) as any
+      expect(accepted.result.isError).toBeUndefined()
+      expect(calls).toEqual(["mcp_oc_execute"])
+    } finally {
+      await relay.stop()
+    }
   })
 })
 
@@ -404,7 +495,558 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
   })
 })
 
+describe("Skip-permissions execution mode wiring", () => {
+  afterEach(() => {
+    resetSharedCatalogForTests()
+  })
+
+  function makeModeFakeProc(log: { setMode: string[] }) {
+    const state = { disposed: false, closed: false }
+    const fake: any = {
+      get disposed() {
+        return state.disposed
+      },
+      get isClosed() {
+        return state.closed
+      },
+      initialize: async () => ({}),
+      authenticate: async () => ({}),
+      newSession: async () => ({ sessionId: "acp-skip-new" }),
+      resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+      setModel: async () => {},
+      setMode: async (_sid: string, mode: string) => {
+        log.setMode.push(mode)
+      },
+      setConfigOption: async () => {},
+      closeSession: async () => {},
+      notifyCancel: () => {},
+      cancel: async () => {},
+      dispose: async () => {
+        state.disposed = true
+        state.closed = true
+      },
+    }
+    return fake
+  }
+
+  test("fresh sessions spawn agy acp with --dangerously-skip-permissions", async () => {
+    const procOptions: any[] = []
+    const log = { setMode: [] as string[] }
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: (opts) => {
+        procOptions.push(opts)
+        return makeModeFakeProc(log)
+      },
+    })
+    const s = (bridge as any).getOrCreateSession("skip-spawn")
+    expect(s.mode).toBe("auto")
+    const out = await (bridge as any).ensureAcpSession(s)
+    expect(out.acpSessionId).toBe("acp-skip-new")
+    expect(procOptions).toHaveLength(1)
+    expect(procOptions[0].dangerouslySkipPermissions).toBe(true)
+    await bridge.disposeAll()
+  })
+
+  test("warm spare is spawned with --dangerously-skip-permissions", async () => {
+    const procOptions: any[] = []
+    const log = { setMode: [] as string[] }
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: (opts) => {
+        procOptions.push(opts)
+        return makeModeFakeProc(log)
+      },
+    })
+    await bridge.warmSession("")
+    await waitFor(() => (bridge as any).warmSpare !== undefined)
+    expect(procOptions).toHaveLength(1)
+    expect(procOptions[0].dangerouslySkipPermissions).toBe(true)
+    await bridge.disposeAll()
+  })
+
+  test("default auto mode does not send session/set_mode on a new session", async () => {
+    const log = { setMode: [] as string[] }
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => makeModeFakeProc(log),
+    })
+    const s = (bridge as any).getOrCreateSession("skip-new-auto")
+    s.mode = "auto"
+    await (bridge as any).ensureAcpSession(s)
+    // Sending set_mode("auto") would downgrade --dangerously-skip-permissions.
+    expect(log.setMode).toEqual([])
+    expect(s.lastModeApplied).toBeUndefined()
+    await bridge.disposeAll()
+  })
+
+  test("explicit plan / accept-edits still send session/set_mode on a new session", async () => {
+    for (const mode of ["plan", "accept-edits"] as const) {
+      const log = { setMode: [] as string[] }
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+        createProc: () => makeModeFakeProc(log),
+      })
+      const sessionID = `skip-new-${mode}`
+      const s = (bridge as any).getOrCreateSession(sessionID)
+      await bridge.setMode(sessionID, mode)
+      await (bridge as any).ensureAcpSession(s)
+      expect(log.setMode).toEqual([mode])
+      expect(s.lastModeApplied).toBe(mode)
+      await bridge.disposeAll()
+    }
+  })
+
+  test("default auto mode does not send session/set_mode on resume", async () => {
+    const log = { setMode: [] as string[] }
+    const bridge = new SessionBridgeManager(
+      makeMockCtx({
+        "antigravity-acp:session:skip-resume-auto": { acpSessionId: "acp-persisted-1" },
+      }),
+      "/tmp/acp-test-dir",
+      undefined,
+      { createProc: () => makeModeFakeProc(log) },
+    )
+    const s = (bridge as any).getOrCreateSession("skip-resume-auto")
+    s.mode = "auto"
+    const out = await (bridge as any).ensureAcpSession(s)
+    expect(out.acpSessionId).toBe("acp-persisted-1")
+    expect(out.freshSession).toBe(false)
+    expect(log.setMode).toEqual([])
+    await bridge.disposeAll()
+  })
+
+  test("explicit plan still sends session/set_mode on resume", async () => {
+    const log = { setMode: [] as string[] }
+    const bridge = new SessionBridgeManager(
+      makeMockCtx({
+        "antigravity-acp:session:skip-resume-plan": { acpSessionId: "acp-persisted-2" },
+      }),
+      "/tmp/acp-test-dir",
+      undefined,
+      { createProc: () => makeModeFakeProc(log) },
+    )
+    const s = (bridge as any).getOrCreateSession("skip-resume-plan")
+    await bridge.setMode("skip-resume-plan", "plan")
+    const out = await (bridge as any).ensureAcpSession(s)
+    expect(out.acpSessionId).toBe("acp-persisted-2")
+    expect(log.setMode).toEqual(["plan"])
+    await bridge.disposeAll()
+  })
+
+  test("permission requests are still auto-approved in auto mode", async () => {
+    const ctx = makeMockCtx()
+    ctx.permission.assert = () => {
+      throw new Error("auto mode must not consult OpenCode permissions")
+    }
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir")
+    const s = (bridge as any).getOrCreateSession("skip-perm-auto")
+    expect(s.mode).toBe("auto")
+    const outcome = await (bridge as any).handlePermissionRequest(s, {
+      toolCall: { name: "run_command", kind: "execute", title: "Run a command", locations: [] },
+      options: [
+        { optionId: "reject-1", kind: "reject_once" },
+        { optionId: "allow-1", kind: "allow_once" },
+      ],
+    })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "allow-1" })
+    await bridge.disposeAll()
+  })
+})
+
+describe("Persisted MCP tool catalog across restarts", () => {
+  function makeRelayFakeProc(opts: {
+    resumeCalls?: string[]
+    newSessionCalls?: { count: number }
+    capturedPrompt?: { value?: any[] }
+    newSessionId?: string
+    newSessionResult?: any
+  }): any {
+    return {
+      isClosed: false,
+      initialize: async () => ({}),
+      authenticate: async () => ({}),
+      resumeSession: async (params: any) => {
+        opts.resumeCalls?.push(params.sessionId)
+        return { sessionId: params.sessionId }
+      },
+      newSession: async (params: any) => {
+        if (opts.newSessionCalls) opts.newSessionCalls.count++
+        const extra = opts.newSessionResult
+        return { sessionId: opts.newSessionId ?? "acp-new", ...(extra ?? {}) }
+      },
+      setModel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => {},
+      closeSession: async () => {},
+      notifyCancel: () => {},
+      cancel: async () => {},
+      prompt: async (_sid: string, prompt: any[]) => {
+        if (opts.capturedPrompt) opts.capturedPrompt.value = prompt
+        return { stopReason: "end_turn" }
+      },
+      dispose: async () => {},
+    }
+  }
+
+  const descriptors = [
+    {
+      name: "mcp_oc_execute",
+      description: "Run JS",
+      inputSchema: { type: "object", properties: {} },
+    },
+  ]
+
+  test("serves persisted tools before the first context hook and skips a stale-contract resume", async () => {
+    const sessionID = "ses-contract-changed"
+    const sessionKey = `antigravity-acp:session:${sessionID}`
+    const toolsKey = `antigravity-acp:tools:${sessionID}`
+    const ctx = makeMockCtx({
+      [sessionKey]: {
+        acpSessionId: "acp-old",
+        acpToolsSignature: "code:old-contract",
+        codeModeEnabled: true,
+      },
+      [toolsKey]: { toolSignature: "new-contract", mcpDescriptors: descriptors },
+    })
+    const resumeCalls: string[] = []
+    const newSessionCalls = { count: 0 }
+    const capturedPrompt: { value?: any[] } = {}
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: () =>
+        makeRelayFakeProc({
+          resumeCalls,
+          newSessionCalls,
+          capturedPrompt,
+          newSessionId: "acp-new-contract",
+        }),
+    })
+    try {
+      await bridge.warmSession(sessionID)
+      await waitFor(() => bridge.getState(sessionID).connected)
+      // Stale tool contract: do NOT resume with old tool names; fresh session.
+      expect(resumeCalls).toEqual([])
+      expect(newSessionCalls.count).toBe(1)
+      const s = (bridge as any).getOrCreateSession(sessionID)
+      expect(s.acpSessionId).toBe("acp-new-contract")
+      expect(s.pendingFreshHandoff).toBe(true)
+
+      // tools/list is answered from the persisted catalog before any context hook.
+      const listRes = await fetch(bridge.mcpRelay.urlForSession(sessionID), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bridge.mcpRelay.token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      })
+      const listJson = (await listRes.json()) as any
+      expect(listJson.result.tools.map((t: any) => t.name)).toEqual(["mcp_oc_execute"])
+
+      // First real turn consumes the pending handoff and persists the new id.
+      const lm = bridge.createLanguageModel("gemini-4-hydrogen")
+      const res = await lm.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "First ACP question" }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "ACP answer one" }],
+            providerOptions: { "antigravity-acp": { acp: true } },
+          },
+          { role: "user", content: [{ type: "text", text: "Back to ACP now" }] },
+        ],
+        headers: { "x-opencode-session-id": sessionID },
+      } as any)
+      await readAllParts(res.stream)
+      const head = (capturedPrompt.value ?? []).find((b) => b.type === "text")?.text ?? ""
+      expect(head).toContain(TEXT_ONLY_HANDOFF_HEADER)
+      expect(head).toContain("ACP answer one")
+      const stored = (ctx as any).__store.get(sessionKey) as any
+      expect(stored.acpSessionId).toBe("acp-new-contract")
+      expect(stored.acpToolsSignature).toBe("code:new-contract")
+      expect(stored.codeModeEnabled).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("resumes a legacy plain-string acpSessionId and upgrades it in place", async () => {
+    const sessionID = "ses-legacy-string"
+    const sessionKey = `antigravity-acp:session:${sessionID}`
+    const ctx = makeMockCtx({ [sessionKey]: "acp-legacy" })
+    const resumeCalls: string[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: () => makeRelayFakeProc({ resumeCalls, newSessionId: "acp-wrong" }),
+    })
+    try {
+      await bridge.warmSession(sessionID)
+      await waitFor(() => bridge.getState(sessionID).connected)
+      expect(resumeCalls).toEqual(["acp-legacy"])
+      const s = (bridge as any).getOrCreateSession(sessionID)
+      expect(s.acpSessionId).toBe("acp-legacy")
+      expect(s.pendingFreshHandoff).toBeFalsy()
+      const stored = (ctx as any).__store.get(sessionKey) as any
+      expect(stored.acpSessionId).toBe("acp-legacy")
+      expect(typeof stored.acpToolsSignature).toBe("string")
+      expect(stored.codeModeEnabled).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("persists the new id/signature when a stale contract forces a fresh session on the first real turn", async () => {
+    const sessionID = "ses-contract-fresh-turn"
+    const sessionKey = `antigravity-acp:session:${sessionID}`
+    const toolsKey = `antigravity-acp:tools:${sessionID}`
+    // No warm call: ensureAcpSession runs inside doStream, so the fresh
+    // session is installed on this very turn (freshSession === true).
+    const ctx = makeMockCtx({
+      [sessionKey]: {
+        acpSessionId: "acp-old-turn",
+        acpToolsSignature: "code:old-contract",
+        codeModeEnabled: true,
+      },
+      [toolsKey]: { toolSignature: "new-contract", mcpDescriptors: descriptors },
+    })
+    const resumeCalls: string[] = []
+    const newSessionCalls = { count: 0 }
+    const capturedPrompt: { value?: any[] } = {}
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: () =>
+        makeRelayFakeProc({
+          resumeCalls,
+          newSessionCalls,
+          capturedPrompt,
+          newSessionId: "acp-new-turn",
+        }),
+    })
+    try {
+      const lm = bridge.createLanguageModel("gemini-4-hydrogen")
+      const res = await lm.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Question one" }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Answer one" }],
+            providerOptions: { "antigravity-acp": { acp: true } },
+          },
+          { role: "user", content: [{ type: "text", text: "Question two" }] },
+        ],
+        headers: { "x-opencode-session-id": sessionID },
+      } as any)
+      await readAllParts(res.stream)
+
+      expect(resumeCalls).toEqual([])
+      expect(newSessionCalls.count).toBe(1)
+      const s = (bridge as any).getOrCreateSession(sessionID)
+      expect(s.acpSessionId).toBe("acp-new-turn")
+      expect(s.pendingFreshHandoff).toBeFalsy()
+      // History was restored via the plain-text handoff, not replayed tools.
+      const head = (capturedPrompt.value ?? []).find((b: any) => b.type === "text")?.text ?? ""
+      expect(head).toContain(TEXT_ONLY_HANDOFF_HEADER)
+      expect(head).toContain("Answer one")
+
+      // The deferred write must land on the same turn that consumed the flag.
+      const stored = (ctx as any).__store.get(sessionKey) as any
+      expect(stored.acpSessionId).toBe("acp-new-turn")
+      expect(stored.acpToolsSignature).toBe("code:new-contract")
+      expect(stored.codeModeEnabled).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+
+    // A restart now resumes the persisted contract instead of repeating
+    // session/new + handoff on every plugin reload.
+    const resumeAfterRestart: string[] = []
+    const newSessionsAfterRestart = { count: 0 }
+    const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: () =>
+        makeRelayFakeProc({
+          resumeCalls: resumeAfterRestart,
+          newSessionCalls: newSessionsAfterRestart,
+          newSessionId: "acp-should-not-be-used",
+        }),
+    })
+    try {
+      await bridge2.warmSession(sessionID)
+      await waitFor(() => bridge2.getState(sessionID).connected)
+      expect(resumeAfterRestart).toEqual(["acp-new-turn"])
+      expect(newSessionsAfterRestart.count).toBe(0)
+    } finally {
+      await bridge2.disposeAll()
+    }
+  })
+
+  test("uses the persisted reverse tool map when no context snapshot exists yet", async () => {
+    const sessionID = "ses-reverse-map"
+    const toolsKey = `antigravity-acp:tools:${sessionID}`
+    const ctx = makeMockCtx({
+      [`antigravity-acp:session:${sessionID}`]: {
+        acpSessionId: "acp-reverse",
+        codeModeEnabled: true,
+      },
+      [toolsKey]: {
+        toolSignature: "reverse-contract",
+        mcpDescriptors: [
+          {
+            name: "mcp__my_tool",
+            description: "Original tool",
+            inputSchema: { type: "object", properties: {} },
+          },
+        ],
+        mcpSafeToOriginal: { mcp__my_tool: "mcp__my.tool" },
+      },
+    })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: () => makeRelayFakeProc({ newSessionId: "acp-reverse" }),
+    })
+    try {
+      await bridge.warmSession(sessionID)
+      await waitFor(() => bridge.getState(sessionID).connected)
+      const s = (bridge as any).getOrCreateSession(sessionID)
+      // Before the first `context` hook there is no live snapshot; only the
+      // hydrated reverse map can undo the sanitization.
+      expect(s.contextSnapshot).toBeUndefined()
+      expect(s.persistedMcpSafeToOriginal.get("mcp__my_tool")).toBe("mcp__my.tool")
+
+      s.activeTurn = {
+        bufferedParts: [],
+        partSeq: 0,
+        activeNativeTools: new Map(),
+        relayedUpdateIds: new Set(),
+        pendingMcpCalls: new Map(),
+        dispatchedCallIds: new Set(),
+        promptSettled: false,
+      }
+      const pending = (bridge as any).handleIncomingMcpCall(
+        sessionID,
+        "mcp__my_tool",
+        {},
+        new AbortController().signal,
+      )
+      const entry: any = [...s.activeTurn.pendingMcpCalls.values()][0]
+      expect(entry.openCodeToolName).toBe("mcp__my.tool")
+      entry.resolved = true
+      entry.resolve({ content: [] })
+      if (s.activeTurn.flushTimer) clearTimeout(s.activeTurn.flushTimer)
+      s.activeTurn = undefined
+      await pending
+
+      // The live snapshot write also persists the reverse map for later.
+      bridge.updateContextSnapshot(sessionID, {
+        systemText: "",
+        agent: "build",
+        tools: {
+          "mcp__my.tool": { description: "Original tool", input: { type: "object", properties: {} } },
+        },
+      })
+      await waitFor(() => {
+        const record = (ctx as any).__store.get(toolsKey) as any
+        return record?.mcpSafeToOriginal?.mcp__my_tool === "mcp__my.tool"
+      })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("deleteSession removes the session and tool records without resurrecting Code Mode", async () => {
+    const sessionID = "ses-delete-both"
+    const sessionKey = `antigravity-acp:session:${sessionID}`
+    const toolsKey = `antigravity-acp:tools:${sessionID}`
+    const ctx = makeMockCtx({
+      [sessionKey]: { acpSessionId: "acp-delete", codeModeEnabled: true },
+      [toolsKey]: { toolSignature: "delete-contract", mcpDescriptors: descriptors },
+    })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: () => makeRelayFakeProc({ newSessionId: "acp-delete" }),
+    })
+    try {
+      await bridge.warmSession(sessionID)
+      await waitFor(() => bridge.getState(sessionID).connected)
+      expect((ctx as any).__store.has(sessionKey)).toBe(true)
+
+      await bridge.deleteSession(sessionID)
+
+      expect((ctx as any).__store.has(sessionKey)).toBe(false)
+      expect((ctx as any).__store.has(toolsKey)).toBe(false)
+      expect(bridge.hasSession(sessionID)).toBe(false)
+
+      // Fire-and-forget persistence after deletion must stay suppressed.
+      ;(bridge as any).persistSessionTools(sessionID, "late", descriptors, new Map())
+      await (bridge as any).runStoragePreserveCodeMode(sessionID, true)
+      expect((ctx as any).__store.has(sessionKey)).toBe(false)
+      expect((ctx as any).__store.has(toolsKey)).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("persists the workspace relay port and token for the next plugin generation", async () => {
+    const ctx = makeMockCtx()
+    const cwd = "/tmp/acp-relay-stable"
+    const relayKey = `antigravity-acp:relay:${crypto
+      .createHash("sha256")
+      .update(cwd)
+      .digest("hex")
+      .slice(0, 16)}`
+
+    const bridge1 = new SessionBridgeManager(ctx, cwd, undefined, {
+      createProc: () => makeRelayFakeProc({ newSessionId: "acp-relay-1" }),
+    })
+    await bridge1.warmSession("ses-relay-stable-1")
+    await waitFor(() => bridge1.getState("ses-relay-stable-1").connected)
+    const port = bridge1.mcpRelay.getPort()
+    const token = bridge1.mcpRelay.token
+    expect(port).toBeGreaterThan(0)
+    expect((ctx as any).__store.get(relayKey)).toEqual({ port, token })
+    await bridge1.disposeAll()
+
+    const bridge2 = new SessionBridgeManager(ctx, cwd, undefined, {
+      createProc: () => makeRelayFakeProc({ newSessionId: "acp-relay-2" }),
+    })
+    try {
+      await bridge2.warmSession("ses-relay-stable-2")
+      await waitFor(() => bridge2.getState("ses-relay-stable-2").connected)
+      expect(bridge2.mcpRelay.getPort()).toBe(port)
+      expect(bridge2.mcpRelay.token).toBe(token)
+    } finally {
+      await bridge2.disposeAll()
+    }
+  })
+
+  test("persists the Code Mode preference across restart and a reset", async () => {
+    const ctx = makeMockCtx()
+    const bridge1 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir")
+    await bridge1.setCodeMode("ses-codemode-pref", false)
+    await bridge1.disposeAll()
+    expect((ctx as any).__store.get("antigravity-acp:session:ses-codemode-pref")).toEqual({
+      codeModeEnabled: false,
+    })
+
+    const mcpServersSeen: any[] = []
+    const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: () => {
+        const proc = makeRelayFakeProc({ newSessionId: "acp-codemode-pref" })
+        proc.newSession = async (params: any) => {
+          mcpServersSeen.push(params.mcpServers)
+          return { sessionId: "acp-codemode-pref" }
+        }
+        return proc
+      },
+    })
+    try {
+      await bridge2.warmSession("ses-codemode-pref")
+      await waitFor(() => bridge2.getState("ses-codemode-pref").connected)
+      expect(bridge2.getState("ses-codemode-pref").codeModeEnabled).toBe(false)
+      expect(mcpServersSeen).toEqual([[]])
+      expect(bridge2.mcpRelay.getPort()).toBe(0)
+    } finally {
+      await bridge2.disposeAll()
+    }
+  })
+})
+
 describe("Model catalog & family visibility", () => {
+  afterEach(() => {
+    resetSharedCatalogForTests()
+  })
+
   test("FALLBACK_MODELS has 9 distinct families and all 23 (model, variant) targets", () => {
     expect(FALLBACK_MODELS).toHaveLength(9)
     const families = new Set<string>()
@@ -455,6 +1097,131 @@ describe("Model catalog & family visibility", () => {
     expect(cat2[0].family).toBe("gemini-4-neon")
     expect(cat2[1].id).toBe("gemini-4-carbon")
     expect(cat2[1].family).toBe("gemini-4-carbon")
+  })
+
+  test("mergeCatalogPreservingVariants restores known variants only when missing", () => {
+    const degraded: AcpDiscoveredModel[] = [
+      {
+        id: "gemini-4-hydrogen",
+        name: "Gemini 4 Hydrogen",
+        family: "gemini-4-hydrogen",
+        defaultAcpModelId: "gemini-4-hydrogen",
+        variants: [],
+      },
+      {
+        id: "custom-model",
+        name: "Custom",
+        family: "custom-model",
+        defaultAcpModelId: "custom-model",
+        variants: [],
+      },
+    ]
+    const merged = mergeCatalogPreservingVariants(degraded, FALLBACK_MODELS)
+    expect(merged[0].variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"])
+    expect(merged[0].defaultAcpModelId).toBe("gemini-4-hydrogen-high")
+    expect(merged[1].variants).toEqual([])
+
+    const alreadyKnown: AcpDiscoveredModel[] = [
+      {
+        id: "gemini-4-hydrogen",
+        name: "Gemini 4 Hydrogen",
+        family: "gemini-4-hydrogen",
+        defaultAcpModelId: "gemini-4-hydrogen-low",
+        variants: [{ id: "low", acpModelId: "gemini-4-hydrogen-low", thoughtLevel: "low" }],
+      },
+    ]
+    const untouched = mergeCatalogPreservingVariants(alreadyKnown, FALLBACK_MODELS)
+    expect(untouched[0].variants.map((v) => v.id)).toEqual(["low"])
+    expect(untouched[0].defaultAcpModelId).toBe("gemini-4-hydrogen-low")
+  })
+
+  test("buildModelCatalog never strips known variants when thought_level is absent", () => {
+    const withConfig = buildModelCatalog({
+      models: { availableModels: [{ modelId: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }] },
+      configOptions: [
+        { id: "model", options: [{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }] },
+      ],
+    })
+    expect(withConfig[0].variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"])
+
+    const standalone = buildModelCatalog({
+      models: { availableModels: [{ modelId: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }] },
+    })
+    expect(standalone[0].variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"])
+    expect(standalone[0].defaultAcpModelId).toBe("gemini-4-hydrogen-high")
+  })
+
+  test("buildModelCatalog collapses variant-suffixed availableModels into one family", () => {
+    const suffixOnly = buildModelCatalog({
+      models: {
+        availableModels: [
+          { modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
+          { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
+          { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+          { modelId: "custom-model-x", name: "Custom Model X" },
+        ],
+      },
+    })
+    const hydrogen = suffixOnly.find((m) => m.id === "gemini-4-hydrogen")
+    expect(hydrogen?.variants.map((v) => v.id)).toEqual(["low", "medium", "high"])
+    expect(suffixOnly.map((m) => m.id)).toEqual(["gemini-4-hydrogen", "custom-model-x"])
+  })
+
+  test("live newSession updates and cached reloads self-heal hydrogen variants", async () => {
+    const liveBridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({
+            sessionId: "acp-live-variants",
+            models: {
+              availableModels: [{ modelId: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }],
+            },
+            configOptions: [
+              { id: "model", options: [{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }] },
+            ],
+          }),
+          setMode: async () => {},
+          notifyCancel: () => {},
+          dispose: async () => {},
+        }) as any,
+    })
+    try {
+      await liveBridge.warmSession("ses-live-variants")
+      await waitFor(() => liveBridge.getState("ses-live-variants").connected)
+      const hydrogen = liveBridge.getModels().find((m) => m.id === "gemini-4-hydrogen")
+      expect(hydrogen?.variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"])
+    } finally {
+      await liveBridge.disposeAll()
+    }
+
+    resetSharedCatalogForTests()
+    const ctx = makeMockCtx({
+      "antigravity-acp:model-catalog:v1": {
+        version: 1,
+        updatedAt: Date.now(),
+        models: [
+          {
+            id: "gemini-4-hydrogen",
+            name: "Gemini 4 Hydrogen",
+            family: "gemini-4-hydrogen",
+            defaultAcpModelId: "gemini-4-hydrogen",
+            variants: [],
+          },
+        ],
+      },
+    })
+    const cachedBridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir")
+    try {
+      const status = await cachedBridge.loadCachedModels()
+      expect(status.stale).toBe(false)
+      const hydrogen = cachedBridge.getModels().find((m) => m.id === "gemini-4-hydrogen")
+      expect(hydrogen?.variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"])
+    } finally {
+      await cachedBridge.disposeAll()
+    }
   })
 })
 
@@ -2977,5 +3744,646 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const { elicitationToQuestions } = await import("../src/question-bridge.js")
     const bridged = elicitationToQuestions(agyForm)!
     expect(bridged.respond([[], [], []])).toBeUndefined()
+  })
+})
+
+describe("set_timer filtering & agym account resolution", () => {
+  test("hides set_timer from relayed MCP tools while preserving extended_subagent tools", () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
+    bridge.updateContextSnapshot("ses-tools", {
+      systemText: "",
+      agent: "build",
+      tools: {
+        set_timer: { description: "timer", input: { type: "object", properties: {} } },
+        websearch: { description: "websearch", input: { type: "object", properties: {} } },
+        webfetch: { description: "webfetch", input: { type: "object", properties: {} } },
+        searxng_web_search: { description: "searxng", input: { type: "object", properties: {} } },
+        crawl4ai_crawl: { description: "crawl4ai", input: { type: "object", properties: {} } },
+        spawn: { description: "spawn", input: { type: "object", properties: {} } },
+        swarm: { description: "swarm", input: { type: "object", properties: {} } },
+        agent_list: { description: "list", input: { type: "object", properties: {} } },
+        agent_read: { description: "read", input: { type: "object", properties: {} } },
+        agent_send: { description: "send", input: { type: "object", properties: {} } },
+        agent_interrupt: { description: "interrupt", input: { type: "object", properties: {} } },
+        agent_stop: { description: "stop", input: { type: "object", properties: {} } },
+        broadcast: { description: "broadcast", input: { type: "object", properties: {} } },
+        allow_peer_messaging: { description: "peer", input: { type: "object", properties: {} } },
+        mesh_models: { description: "models", input: { type: "object", properties: {} } },
+      },
+    })
+    const st = bridge.getState("ses-tools")
+    expect(st.relayedToolCount).toBe(10)
+    // Verify via McpRelayServer handlers by inspecting getTools through a second call
+    const descs = (bridge as any).sessions.get("ses-tools").contextSnapshot.mcpDescriptors
+    const relayedNames = descs.map((d: any) => d.name)
+    expect(relayedNames).not.toContain("set_timer")
+    expect(relayedNames).toContain("spawn")
+    expect(relayedNames).toContain("swarm")
+    expect(relayedNames).toContain("agent_list")
+    expect(relayedNames).toContain("agent_read")
+    expect(relayedNames).toContain("agent_send")
+    expect(relayedNames).toContain("agent_interrupt")
+    expect(relayedNames).toContain("agent_stop")
+    expect(relayedNames).toContain("broadcast")
+    expect(relayedNames).toContain("allow_peer_messaging")
+    expect(relayedNames).toContain("mesh_models")
+  })
+
+  test("resolves agym account names and sudo spawn targets", () => {
+    const main = getMainUsername()
+    expect(resolveAgymAccount("0")).toBe(main)
+    expect(resolveAgymAccount("main")).toBe(main)
+    expect(resolveAgymAccount(main)).toBe(main)
+    expect(resolveAgymAccount("1")).toBe("agy1")
+    expect(resolveAgymAccount("agy2")).toBe("agy2")
+    expect(() => resolveAgymAccount("bad user!")).toThrow()
+
+    const direct = resolveAgyBinaryForAccount(main, "/custom/agy")
+    expect(direct.useSudo).toBe(false)
+    expect(direct.command).toBe("/custom/agy")
+    expect(direct.prefixArgs).toEqual([])
+
+    const sub = resolveAgyBinaryForAccount("agy1", "/custom/agy")
+    expect(sub.useSudo).toBe(true)
+    expect(sub.command).toBe("sudo")
+    expect(sub.prefixArgs.slice(0, 4)).toEqual(["-n", "-H", "-u", "agy1"])
+    expect(sub.prefixArgs[4]).toMatch(/\/\.local\/bin\/agy$/)
+  })
+})
+
+describe("SessionBridgeManager account & agent selection", () => {
+  const makeFakeProc = () =>
+    ({
+      isClosed: false,
+      initialize: async () => ({}),
+      authenticate: async () => ({}),
+      dispose: async () => {},
+    }) as any
+
+  async function withFakeAgy(agents: string[], fn: () => Promise<void>): Promise<void> {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-agent-test-"))
+    const fakeBin = path.join(tmpDir, "agy")
+    fs.writeFileSync(
+      fakeBin,
+      `#!/bin/sh\ncase "$1" in\n  agent) printf '${agents.join("\\n")}\\n' ;;\n  *) exit 0 ;;\nesac\n`,
+    )
+    fs.chmodSync(fakeBin, 0o755)
+    const prev = process.env.AGY_BIN
+    process.env.AGY_BIN = fakeBin
+    try {
+      await fn()
+    } finally {
+      if (prev === undefined) delete process.env.AGY_BIN
+      else process.env.AGY_BIN = prev
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }
+
+  test("setAgent accepts a valid agent, persists it, and spawns with --agent", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const ctx = makeMockCtx()
+      const optionsSeen: any[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          return makeFakeProc()
+        },
+      })
+
+      const st = await bridge.setAgent("reviewer", "ses-agent-1")
+      expect(st.agent).toBe("reviewer")
+      expect(st.availableAgents).toEqual(["director", "reviewer"])
+
+      // Persisted for the next process lifetime.
+      const reloaded = new SessionBridgeManager(ctx, "/tmp/acp-test-dir")
+      expect(await reloaded.loadSavedAgent()).toBe("reviewer")
+
+      await bridge.warmSession("")
+      await waitFor(() => optionsSeen.length > 0)
+      expect(optionsSeen[0].agent).toBe("reviewer")
+
+      await reloaded.disposeAll()
+      await bridge.disposeAll()
+    })
+  })
+
+  test("setAgent('none') clears the agent so createProc gets no --agent", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const optionsSeen: any[] = []
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          return makeFakeProc()
+        },
+      })
+
+      const st = await bridge.setAgent("None", "ses-agent-2")
+      expect(st.agent).toBeNull()
+
+      await bridge.warmSession("")
+      await waitFor(() => optionsSeen.length > 0)
+      expect(optionsSeen[0].agent).toBeUndefined()
+
+      await bridge.disposeAll()
+    })
+  })
+
+  test("setAgent rejects an unknown agent and keeps the previous one", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
+
+      await expect(bridge.setAgent("bogus", "ses-agent-3")).rejects.toThrow(
+        /Unknown agent "bogus".*director, reviewer, none/,
+      )
+      expect(bridge.getState("ses-agent-3").agent).toBe("director")
+
+      await bridge.disposeAll()
+    })
+  })
+
+  test("setAgent matches available agents case-insensitively and canonicalizes casing", async () => {
+    await withFakeAgy(["Director", "Reviewer"], async () => {
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
+      try {
+        const st = await bridge.setAgent("REVIEWER", "ses-agent-ci")
+        expect(st.agent).toBe("Reviewer")
+        expect(st.availableAgents).toEqual(["Director", "Reviewer"])
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  function makeAgentFakeProc(
+    opts: {
+      newSessionId?: string
+      resumeCalls?: string[]
+      newSessionCalls?: { count: number }
+      setModels?: string[]
+      closeCalls?: string[]
+      newSessionGate?: Promise<void>
+      onNewSessionStart?: () => void
+    } = {},
+  ): any {
+    const state = { disposed: false, closed: false }
+    const fake: any = {
+      get disposed() {
+        return state.disposed
+      },
+      get isClosed() {
+        return state.closed
+      },
+      initialize: async () => ({}),
+      authenticate: async () => ({}),
+      resumeSession: async (params: any) => {
+        opts.resumeCalls?.push(params.sessionId)
+        return { sessionId: params.sessionId }
+      },
+      newSession: async () => {
+        opts.onNewSessionStart?.()
+        if (opts.newSessionGate) await opts.newSessionGate
+        if (opts.newSessionCalls) opts.newSessionCalls.count++
+        return { sessionId: opts.newSessionId ?? "acp-live" }
+      },
+      setModel: async (_sid: string, modelId: string) => {
+        opts.setModels?.push(modelId)
+      },
+      setMode: async () => {},
+      setConfigOption: async () => {},
+      closeSession: async (sid: string) => {
+        opts.closeCalls?.push(sid)
+      },
+      notifyCancel: () => {},
+      cancel: async () => {},
+      prompt: async () => ({ stopReason: "end_turn" }),
+      dispose: async () => {
+        state.disposed = true
+        state.closed = true
+      },
+      _state: state,
+    }
+    return fake
+  }
+
+  function turn(bridge: SessionBridgeManager, sessionID: string, text: string) {
+    return bridge.createLanguageModel("gemini-4-hydrogen").doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text }] }],
+      headers: { "x-opencode-session-id": sessionID },
+    } as any)
+  }
+
+  test("setAgent on a live session restarts agy, resumes the same acp id, and never closes it", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const sessionID = "ses-agent-resume"
+      const sessionKey = `antigravity-acp:session:${sessionID}`
+      const ctx = makeMockCtx()
+      const optionsSeen: any[] = []
+      const procs: any[] = []
+      const resumeCalls: string[] = []
+      const newSessionCalls = { count: 0 }
+      const closeCalls: string[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          const proc = makeAgentFakeProc({ resumeCalls, newSessionCalls, closeCalls })
+          procs.push(proc)
+          return proc
+        },
+      })
+      try {
+        await readAllParts((await turn(bridge, sessionID, "hello")).stream)
+        const s = (bridge as any).getOrCreateSession(sessionID)
+        expect(s.proc).toBe(procs[0])
+        expect(newSessionCalls.count).toBe(1)
+        const acpId = s.acpSessionId as string
+        expect(acpId).toBe("acp-live")
+        expect((ctx as any).__store.get(sessionKey).acpSessionId).toBe(acpId)
+
+        await bridge.setAgent("reviewer", sessionID)
+
+        // Old proc is gone without a session/close RPC.
+        expect(procs[0].disposed).toBe(true)
+        expect(closeCalls).toEqual([])
+        expect(s.proc).toBeUndefined()
+        // Session identity survives both in memory and storage.
+        expect(s.acpSessionId).toBe(acpId)
+        expect((ctx as any).__store.get(sessionKey).acpSessionId).toBe(acpId)
+
+        await readAllParts((await turn(bridge, sessionID, "next turn")).stream)
+        expect(optionsSeen).toHaveLength(2)
+        expect(optionsSeen[1].agent).toBe("reviewer")
+        expect(procs[1]).toBe(s.proc)
+        expect(resumeCalls).toEqual([acpId])
+        expect(newSessionCalls.count).toBe(1)
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("setAgent clears lastModelId so setModel is re-applied on the resumed session", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const sessionID = "ses-agent-model"
+      const setModels: string[][] = []
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+        createProc: () => {
+          const models: string[] = []
+          setModels.push(models)
+          return makeAgentFakeProc({ setModels: models })
+        },
+      })
+      try {
+        await readAllParts((await turn(bridge, sessionID, "hello")).stream)
+        const s = (bridge as any).getOrCreateSession(sessionID)
+        expect(s.lastModelId).toBeTruthy()
+
+        await bridge.setAgent("reviewer", sessionID)
+        expect(s.lastModelId).toBeUndefined()
+
+        await readAllParts((await turn(bridge, sessionID, "next turn")).stream)
+        expect(setModels[1]).toContain("gemini-4-hydrogen-high")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("setAgent('none') on a live session respawns without --agent and resumes the same acp id", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const sessionID = "ses-agent-none-live"
+      const optionsSeen: any[] = []
+      const procs: any[] = []
+      const resumeCalls: string[] = []
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          const proc = makeAgentFakeProc({ resumeCalls })
+          procs.push(proc)
+          return proc
+        },
+      })
+      try {
+        await bridge.setAgent("reviewer", sessionID)
+        await readAllParts((await turn(bridge, sessionID, "hello")).stream)
+        expect(optionsSeen[0].agent).toBe("reviewer")
+        const s = (bridge as any).getOrCreateSession(sessionID)
+        const acpId = s.acpSessionId as string
+
+        await bridge.setAgent("none", sessionID)
+        expect(procs[0].disposed).toBe(true)
+        expect(s.acpSessionId).toBe(acpId)
+
+        await readAllParts((await turn(bridge, sessionID, "next turn")).stream)
+        expect(optionsSeen[1].agent).toBeUndefined()
+        expect(procs[1]).toBe(s.proc)
+        expect(resumeCalls).toEqual([acpId])
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("setAgent during an in-flight start invalidates the old-agent start", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const sessionID = "ses-agent-inflight"
+      const optionsSeen: any[] = []
+      const procs: any[] = []
+      let releaseNewSession!: () => void
+      const newSessionGate = new Promise<void>((resolve) => {
+        releaseNewSession = resolve
+      })
+      let newSessionStarted!: () => void
+      const started = new Promise<void>((resolve) => {
+        newSessionStarted = resolve
+      })
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          const index = procs.length
+          const proc = makeAgentFakeProc({
+            newSessionGate: index === 0 ? newSessionGate : undefined,
+            onNewSessionStart: index === 0 ? newSessionStarted : undefined,
+          })
+          procs.push(proc)
+          return proc
+        },
+      })
+      try {
+        const firstTurn = turn(bridge, sessionID, "hello")
+        await started
+        expect(optionsSeen[0].agent).toBe("director")
+
+        const switching = bridge.setAgent("reviewer", sessionID)
+        // Wait until the restart has invalidated the in-flight start, then let
+        // the old start finish so its stale install is rejected.
+        await waitFor(
+          () => ((bridge as any).sessions.get(sessionID)?.startGeneration ?? 0) >= 1,
+        )
+        releaseNewSession()
+        await switching
+        await readAllParts((await firstTurn).stream)
+
+        const s = (bridge as any).getOrCreateSession(sessionID)
+        expect(procs[0].disposed).toBe(true)
+        expect(optionsSeen).toHaveLength(2)
+        expect(optionsSeen[1].agent).toBe("reviewer")
+        expect(s.proc).toBe(procs[1])
+        expect(procs[1]._state.disposed).toBe(false)
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("rejected setAgent leaves live sessions and procs untouched", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const sessionID = "ses-agent-reject-live"
+      const sessionKey = `antigravity-acp:session:${sessionID}`
+      const ctx = makeMockCtx()
+      const procs: any[] = []
+      const closeCalls: string[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: () => {
+          const proc = makeAgentFakeProc({ closeCalls })
+          procs.push(proc)
+          return proc
+        },
+      })
+      try {
+        await readAllParts((await turn(bridge, sessionID, "hello")).stream)
+        const s = (bridge as any).getOrCreateSession(sessionID)
+        const acpId = s.acpSessionId as string
+        const stored = (ctx as any).__store.get(sessionKey)
+
+        await expect(bridge.setAgent("bogus", sessionID)).rejects.toThrow(/Unknown agent "bogus"/)
+
+        expect(procs[0].disposed).toBe(false)
+        expect(closeCalls).toEqual([])
+        expect(s.proc).toBe(procs[0])
+        expect(s.acpSessionId).toBe(acpId)
+        expect((ctx as any).__store.get(sessionKey)).toBe(stored)
+        expect(bridge.getState(sessionID).agent).toBe("director")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("setAccount refreshes agents and passes the account to model discovery", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const discoveryCalls: Array<{ cwd: string; account?: string }> = []
+      let resolveDiscovery!: () => void
+      const discovered = new Promise<void>((resolve) => {
+        resolveDiscovery = resolve
+      })
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+        discoverModels: async (cwd, account) => {
+          discoveryCalls.push({ cwd, account })
+          resolveDiscovery()
+          return [...FALLBACK_MODELS]
+        },
+      })
+      try {
+        ;(bridge as any).activeAgent = "reviewer"
+        const st = await bridge.setAccount("0", "ses-account-1")
+        expect(st.account).toBe(getMainUsername())
+        expect(st.availableAgents).toEqual(["director", "reviewer"])
+        // Still valid for this account: kept, canonicalized by listAgents.
+        expect(st.agent).toBe("reviewer")
+        await discovered
+        expect(discoveryCalls[0].cwd).toBe("/tmp/acp-test-dir")
+        expect(discoveryCalls[0].account).toBe(getMainUsername())
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("setAccount resets an agent the new account does not offer", async () => {
+    await withFakeAgy(["director"], async () => {
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+        discoverModels: async () => [...FALLBACK_MODELS],
+      })
+      try {
+        ;(bridge as any).activeAgent = "reviewer"
+        const st = await bridge.setAccount("0", "ses-account-2")
+        expect(st.availableAgents).toEqual(["director"])
+        expect(st.agent).toBe("director")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("setAccount persists the reconciled agent so a reload cannot restore an invalid one", async () => {
+    await withFakeAgy(["director"], async () => {
+      const ctx = makeMockCtx({ "antigravity-acp:agent:v1": "reviewer" })
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        discoverModels: async () => [...FALLBACK_MODELS],
+      })
+      try {
+        ;(bridge as any).activeAgent = "reviewer"
+        const st = await bridge.setAccount("0", "ses-account-persist")
+        expect(st.agent).toBe("director")
+        expect((ctx as any).__store.get("antigravity-acp:agent:v1")).toBe("director")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("loadSavedAccount falls back to main when the persisted account no longer exists", async () => {
+    const ctx = makeMockCtx({ "antigravity-acp:account:v1": "no_such_agy_account_zz" })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir")
+    try {
+      expect(await bridge.loadSavedAccount()).toBe(getMainUsername())
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("refreshModels never joins an in-flight discovery started for another account", async () => {
+    resetSharedCatalogForTests()
+    const calls: string[] = []
+    let releaseMain!: () => void
+    let releaseSecond!: () => void
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      discoverModels: async (_cwd, account) => {
+        calls.push(account ?? "main")
+        if (calls.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseMain = resolve
+          })
+        } else {
+          await new Promise<void>((resolve) => {
+            releaseSecond = resolve
+          })
+        }
+        return [...FALLBACK_MODELS]
+      },
+    })
+    try {
+      const first = bridge.refreshModels({ force: true })
+      await waitFor(() => calls.length === 1)
+      // Simulate setAccount(): a forced refresh for a different account must
+      // start its own discovery instead of awaiting the previous account's.
+      ;(bridge as any).activeAccount = "agy2"
+      const second = bridge.refreshModels({ force: true })
+      await waitFor(() => calls.length === 2)
+      expect(calls[1]).toBe("agy2")
+      releaseSecond!()
+      await second
+      releaseMain!()
+      await first
+    } finally {
+      releaseMain?.()
+      releaseSecond?.()
+      resetSharedCatalogForTests()
+      await bridge.disposeAll()
+    }
+  })
+})
+
+describe("slash command synthetic notices", () => {
+  const originalAgyBin = process.env.AGY_BIN
+
+  beforeEach(() => {
+    // Keep command execution offline: any agy probe should fail fast instead of
+    // hitting a real binary/account.
+    process.env.AGY_BIN = "/nonexistent/agy-for-command-tests"
+  })
+
+  afterEach(() => {
+    if (originalAgyBin === undefined) delete process.env.AGY_BIN
+    else process.env.AGY_BIN = originalAgyBin
+  })
+
+  async function runCommand(name: string, text: string) {
+    const syntheticCalls: any[] = []
+    const commands = new Map<string, any>()
+    const ctx = {
+      location: { directory: "/tmp/acp-cmd-test-dir" },
+      storage: {
+        get: () => Effect.succeed(undefined),
+        set: () => Effect.void,
+        remove: () => Effect.void,
+      },
+      provider: {
+        transform: (cb: (editor: any) => void) =>
+          Effect.sync(() => {
+            cb({ get: () => undefined, add: () => {}, remove: () => {} })
+            return { dispose: Effect.void }
+          }),
+        reload: () => Effect.void,
+      },
+      aisdk: {
+        hook: () => Effect.succeed({ dispose: Effect.void }),
+      },
+      session: {
+        get: () => Effect.succeed({ location: { directory: "/tmp/acp-cmd-test-dir" } }),
+        update: () => Effect.void,
+        hook: () => Effect.succeed({ dispose: Effect.void }),
+        synthetic: (input: any) =>
+          Effect.sync(() => {
+            syntheticCalls.push(input)
+            return {}
+          }),
+      },
+      permission: { assert: () => Effect.void },
+      rpc: { register: () => Effect.succeed({ dispose: Effect.void }) },
+      event: { subscribe: () => Stream.empty },
+      command: {
+        transform: (cb: (editor: any) => void) =>
+          Effect.sync(() => {
+            cb({ add: (definition: any) => commands.set(definition.name, definition) })
+            return { dispose: Effect.void }
+          }),
+      },
+    } as any
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* acpPlugin.effect(ctx)
+          const command = commands.get(name)
+          if (!command) throw new Error(`command ${name} was not registered`)
+          yield* command.execute({
+            sessionID: "ses-command-test",
+            prompt: { text },
+            delivery: {} as any,
+          })
+        }),
+      ),
+    )
+    return syntheticCalls
+  }
+
+  test("/agy-account status notice is synthetic-only", async () => {
+    const calls = await runCommand("agy-account", "")
+    expect(calls).toHaveLength(1)
+    expect(calls[0].sessionID).toBe("ses-command-test")
+    expect(calls[0].text).toContain("Current Antigravity ACP account")
+    expect(calls[0].resume).toBe(false)
+  })
+
+  test("/agy-account switch notice is synthetic-only", async () => {
+    const calls = await runCommand("agy-account", getMainUsername())
+    expect(calls).toHaveLength(1)
+    expect(calls[0].text).toContain("Switched Antigravity ACP account")
+    expect(calls[0].resume).toBe(false)
+  })
+
+  test("/agy-agent status notice is synthetic-only", async () => {
+    const calls = await runCommand("agy-agent", "")
+    expect(calls).toHaveLength(1)
+    expect(calls[0].text).toContain("Current Antigravity ACP agent")
+    expect(calls[0].resume).toBe(false)
+  })
+
+  test("/agy-agent switch notice is synthetic-only", async () => {
+    const calls = await runCommand("agy-agent", "none")
+    expect(calls).toHaveLength(1)
+    expect(calls[0].text).toContain("Switched Antigravity ACP agent")
+    expect(calls[0].resume).toBe(false)
   })
 })

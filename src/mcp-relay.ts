@@ -23,6 +23,26 @@ export interface McpRelayHandlers {
   ) => Promise<McpCallToolResult>
 }
 
+export interface McpRelayServerOptions {
+  /** Preferred loopback port; falls back to an ephemeral port when unavailable. */
+  readonly preferredPort?: number
+  /** Stable bearer token shared across plugin reloads. */
+  readonly token?: string
+}
+
+const PREFERRED_PORT_RETRIES = 2
+const PREFERRED_PORT_RETRY_DELAY_MS = 150
+
+function isValidPort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535
+}
+
+function isAddressInUse(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | undefined)?.code === "EADDRINUSE"
+}
+
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
 export function normalizeMcpInputSchema(schema: any): Record<string, any> {
   if (!schema || typeof schema !== "object") {
     return { type: "object", properties: {} }
@@ -39,15 +59,47 @@ export function normalizeMcpInputSchema(schema: any): Record<string, any> {
 }
 
 export class McpRelayServer {
-  readonly token: string
+  private tokenValue: string
+  private preferredPort = 0
   private server?: http.Server
   private port = 0
   private started = false
   private generation = 0
   private startPromise?: Promise<void>
 
-  constructor(private readonly handlers: McpRelayHandlers) {
-    this.token = crypto.randomBytes(24).toString("hex")
+  constructor(
+    private readonly handlers: McpRelayHandlers,
+    options?: McpRelayServerOptions,
+  ) {
+    this.tokenValue =
+      options?.token && options.token.length > 0
+        ? options.token
+        : crypto.randomBytes(24).toString("hex")
+    if (isValidPort(options?.preferredPort)) {
+      this.preferredPort = options.preferredPort
+    }
+  }
+
+  get token(): string {
+    return this.tokenValue
+  }
+
+  getPort(): number {
+    return this.port
+  }
+
+  /**
+   * Applies a persisted identity before `start()`. No-op once the relay is
+   * starting/started, so a live server is never reconfigured underneath agy.
+   */
+  configure(options: McpRelayServerOptions): void {
+    if (this.started || this.startPromise) return
+    if (isValidPort(options.preferredPort)) {
+      this.preferredPort = options.preferredPort
+    }
+    if (typeof options.token === "string" && options.token.length > 0) {
+      this.tokenValue = options.token
+    }
   }
 
   async start(): Promise<void> {
@@ -55,80 +107,142 @@ export class McpRelayServer {
     if (this.startPromise) return this.startPromise
 
     const gen = ++this.generation
-    const server = http.createServer((req, res) => {
+    let resolveStart!: () => void
+    let rejectStart!: (err: unknown) => void
+    const startPromise = new Promise<void>((resolve, reject) => {
+      resolveStart = resolve
+      rejectStart = reject
+    })
+    this.startPromise = startPromise
+
+    const run = async (): Promise<void> => {
+      let server: http.Server | undefined
+      try {
+        server = this.createServer()
+        this.server = server
+        let boundPort: number
+        if (this.preferredPort > 0) {
+          let attempt = 0
+          for (;;) {
+            try {
+              boundPort = await this.listenOnce(server, this.preferredPort)
+              break
+            } catch (err) {
+              if (!isAddressInUse(err)) throw err
+              await this.closeServerQuietly(server)
+              if (this.generation !== gen) {
+                throw new Error("McpRelayServer stopped during startup")
+              }
+              // A previous plugin instance may still be closing the port:
+              // retry briefly before falling back to an ephemeral port.
+              if (attempt >= PREFERRED_PORT_RETRIES) {
+                server = this.createServer()
+                this.server = server
+                boundPort = await this.listenOnce(server, 0)
+                break
+              }
+              attempt++
+              await delay(PREFERRED_PORT_RETRY_DELAY_MS)
+              if (this.generation !== gen) {
+                throw new Error("McpRelayServer stopped during startup")
+              }
+              server = this.createServer()
+              this.server = server
+            }
+          }
+        } else {
+          boundPort = await this.listenOnce(server, 0)
+        }
+
+        if (this.generation !== gen) {
+          if (this.server === server) this.server = undefined
+          await this.closeServerQuietly(server)
+          throw new Error("McpRelayServer stopped during startup")
+        }
+
+        this.port = boundPort
+        this.started = true
+        resolveStart()
+      } catch (err) {
+        if (server) {
+          if (this.server === server) this.server = undefined
+          await this.closeServerQuietly(server)
+        }
+        rejectStart(err)
+      } finally {
+        if (this.startPromise === startPromise) this.startPromise = undefined
+      }
+    }
+
+    void run()
+    return startPromise
+  }
+
+  private createServer(): http.Server {
+    return http.createServer((req, res) => {
       void this.handleHttp(req, res)
     })
-    this.server = server
+  }
 
-    this.startPromise = new Promise<void>((resolve, reject) => {
+  /**
+   * Binds one HTTP server and resolves with the actual port. Rejects with the
+   * socket error (e.g. EADDRINUSE) so `start()` can retry another port.
+   */
+  private listenOnce(server: http.Server, port: number): Promise<number> {
+    return new Promise<number>((resolve, reject) => {
       let settled = false
       const cleanup = () => {
         server.off("error", onError)
         server.off("close", onClose)
+        server.off("listening", onListening)
       }
       const onError = (err: Error) => {
         if (settled) return
         settled = true
         cleanup()
-        this.startPromise = undefined
-        if (this.server === server) {
-          this.server = undefined
-        }
-        try {
-          ;(server as any).closeAllConnections?.()
-          server.close()
-        } catch {}
         reject(err)
       }
       const onClose = () => {
         if (settled) return
         settled = true
         cleanup()
-        this.startPromise = undefined
-        if (this.server === server) {
-          this.server = undefined
-        }
         reject(new Error("McpRelayServer stopped during startup"))
       }
-      server.once("error", onError)
-      server.once("close", onClose)
-      server.listen(0, "127.0.0.1", () => {
+      const onListening = () => {
         if (settled) return
         settled = true
         cleanup()
-        this.startPromise = undefined
-
-        if (this.generation !== gen) {
-          if (this.server === server) {
-            this.server = undefined
-          }
-          try {
-            ;(server as any).closeAllConnections?.()
-            server.close()
-          } catch {}
-          reject(new Error("McpRelayServer stopped during startup"))
-          return
-        }
-
         const addr = server.address()
         if (!addr || typeof addr === "string") {
-          if (this.server === server) {
-            this.server = undefined
-          }
-          try {
-            ;(server as any).closeAllConnections?.()
-            server.close()
-          } catch {}
-          reject(new Error("McpRelayServer failed to bind an ephemeral TCP port"))
+          reject(new Error("McpRelayServer failed to bind a TCP port"))
           return
         }
-
-        this.port = addr.port
-        this.started = true
-        resolve()
-      })
+        resolve(addr.port)
+      }
+      server.once("error", onError)
+      server.once("close", onClose)
+      server.once("listening", onListening)
+      try {
+        server.listen(port, "127.0.0.1")
+      } catch (err) {
+        settled = true
+        cleanup()
+        reject(err)
+      }
     })
-    return this.startPromise
+  }
+
+  private async closeServerQuietly(server: http.Server): Promise<void> {
+    try {
+      ;(server as any).closeAllConnections?.()
+    } catch {}
+    await new Promise<void>((resolve) => {
+      try {
+        server.close(() => resolve())
+      } catch {
+        resolve()
+      }
+    })
   }
 
   urlForSession(sessionID: string): string {
@@ -254,20 +368,37 @@ export class McpRelayServer {
         }))
         result = { tools }
       } else if (method === "tools/call") {
-        const ac = new AbortController()
-        const onClose = () => {
-          if (!res.writableFinished) ac.abort()
-        }
-        res.on("close", onClose)
-        try {
-          result = await this.handlers.callTool(
-            sessionID,
-            String(params.name ?? ""),
-            params.arguments ?? {},
-            ac.signal,
-          )
-        } finally {
-          res.off("close", onClose)
+        const toolName = String(params.name ?? "")
+        const catalog = this.handlers.getTools(sessionID)
+        // Defense in depth: after an OpenCode restart a session may hold a
+        // persisted tool catalog that no longer matches the call agy cached
+        // before the restart. Never blindly forward an unregistered name.
+        if (catalog.length > 0 && !catalog.some((tool) => tool.name === toolName)) {
+          result = {
+            content: [
+              {
+                type: "text",
+                text: `Tool "${toolName}" is not registered in the current Antigravity ACP session catalog. Refresh the tool list (new turn) and use a name from tools/list.`,
+              },
+            ],
+            isError: true,
+          }
+        } else {
+          const ac = new AbortController()
+          const onClose = () => {
+            if (!res.writableFinished) ac.abort()
+          }
+          res.on("close", onClose)
+          try {
+            result = await this.handlers.callTool(
+              sessionID,
+              toolName,
+              params.arguments ?? {},
+              ac.signal,
+            )
+          } finally {
+            res.off("close", onClose)
+          }
         }
       } else {
         this.sendJsonRpc(res, {

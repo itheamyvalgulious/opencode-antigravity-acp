@@ -7,13 +7,20 @@ import type {
 } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
+import crypto from "node:crypto"
 import {
   AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildModelCatalog,
   discoverAcpModels,
+  getMainUsername,
+  listAgents,
+  listAgymAccounts,
+  mergeCatalogPreservingVariants,
+  probeAgymAccount,
   resolveAcpModelTarget,
+  resolveAgymAccount,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
@@ -78,7 +85,33 @@ const NATIVE_SHADOWED_TOOLS = new Set([
   "list",
   // agy's own ask_question is bridged to this tool, so don't offer it twice.
   OPENCODE_QUESTION_TOOL,
+  // agy has its own native `schedule` tool; hide OpenCode's `set_timer`.
+  "set_timer",
+  // agy has native searxng/crawl4ai MCPs and search_web; hide OpenCode web/search tools.
+  "websearch",
+  "webfetch",
+  "web_url_read",
 ])
+
+const SHADOWED_MCP_PREFIXES = ["searxng", "crawl4ai"] as const
+
+function isShadowedToolName(toolName: string): boolean {
+  if (NATIVE_SHADOWED_TOOLS.has(toolName)) return true
+  const lower = toolName.toLowerCase()
+  return SHADOWED_MCP_PREFIXES.some(
+    (prefix) => lower === prefix || lower.startsWith(`${prefix}_`) || lower.startsWith(`${prefix}.`),
+  )
+}
+
+/** Case-insensitive agent lookup that canonicalizes to agy's exact casing. */
+function canonicalAgentName(
+  name: string | undefined,
+  available: readonly string[],
+): string | undefined {
+  if (name === undefined) return undefined
+  const lower = name.toLowerCase()
+  return available.find((agent) => agent.toLowerCase() === lower)
+}
 
 export interface SessionContextSnapshot {
   readonly systemText: string
@@ -93,6 +126,10 @@ export interface SessionPublicState {
   readonly sessionID: string
   readonly mode: AcpMode
   readonly codeModeEnabled: boolean
+  readonly account: string
+  readonly availableAccounts: readonly string[]
+  readonly agent: string | null
+  readonly availableAgents: readonly string[]
   readonly starting: boolean
   readonly acpSessionId: string | null
   readonly connected: boolean
@@ -187,6 +224,30 @@ interface BridgeSession {
    * session instead of reusing a stale 0-tool id.
    */
   acpToolsSignature?: string
+  /**
+   * Descriptors loaded from storage before the first `context` hook after a
+   * plugin reload. Keeps `tools/list` non-empty when a session is resumed
+   * from an `agy acp` id whose original tool catalog is only on disk.
+   */
+  persistedMcpDescriptors?: McpToolDescriptor[]
+  persistedToolSignature?: string
+  /**
+   * Safe->original MCP tool name map loaded from storage. Lets a resumed
+   * session reverse sanitized names on the relay even before the first
+   * `context` hook rebuilds the live snapshot.
+   */
+  persistedMcpSafeToOriginal?: Map<string, string>
+  /** One-shot hydration guard for the persisted session/tool catalog. */
+  storageHydrated?: boolean
+  storageHydration?: Promise<void>
+  /** True once the user (not storage hydration) chose the Code Mode flag. */
+  codeModeExplicit?: boolean
+  /**
+   * Set by deleteSession: suppresses storage writes (Code Mode preservation,
+   * tool catalog persistence) that would otherwise resurrect the deleted
+   * session record.
+   */
+  deleted?: boolean
 }
 
 interface WarmSpare {
@@ -196,9 +257,16 @@ interface WarmSpare {
 }
 
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
+const TOOLS_STORAGE_KEY_PREFIX = "antigravity-acp:tools:"
+const RELAY_STORAGE_KEY_PREFIX = "antigravity-acp:relay:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
+const ACCOUNT_STORAGE_KEY = "antigravity-acp:account:v1"
+const AGENT_STORAGE_KEY = "antigravity-acp:agent:v1"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
+
+/** Cap the tombstone set; ids are dropped as soon as a session is recreated. */
+const MAX_DELETED_SESSION_TOMBSTONES = 1024
 
 /**
  * Upper bound on idle pre-warmed sessions. Clicking across many sessions must
@@ -242,11 +310,14 @@ function isGlobalBreakerError(message: string): boolean {
 let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
 let sharedCatalogUpdatedAt = 0
 let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
+/** Account the in-flight shared discovery was started for. */
+let sharedDiscoveryAccount: string | undefined
 
 export function resetSharedCatalogForTests(): void {
   sharedCatalog = undefined
   sharedCatalogUpdatedAt = 0
   sharedDiscoveryPromise = undefined
+  sharedDiscoveryAccount = undefined
 }
 
 function isValidCatalog(raw: unknown): raw is readonly AcpDiscoveredModel[] {
@@ -360,7 +431,7 @@ function buildDescriptors(
 
   for (const [toolName, info] of Object.entries(tools)) {
     if (toolName === ACP_PROVIDER_ID) continue
-    if (!includeNativeShadowed && NATIVE_SHADOWED_TOOLS.has(toolName)) continue
+    if (!includeNativeShadowed && isShadowedToolName(toolName)) continue
     const safeName = sanitizeMcpToolName(toolName, used)
     mcpSafeToOriginal.set(safeName, toolName)
     mcpDescriptors.push({
@@ -381,7 +452,12 @@ function buildDescriptors(
 function acpToolsSignatureFor(s: BridgeSession): string {
   if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
-  if (!snap) return "code:__missing__"
+  if (!snap) {
+    // After a plugin reload the live snapshot arrives on the first `context`
+    // hook; until then the persisted catalog describes the same tool contract.
+    if (s.persistedToolSignature) return `code:${s.persistedToolSignature}`
+    return "code:__missing__"
+  }
   return `code:${snap.toolSignature}`
 }
 
@@ -405,10 +481,15 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
+  /** Deleted ids whose fire-and-forget storage writes must not resurrect them. */
+  private deletedSessions = new Set<string>()
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
-  private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
+  private discoverModelsFn: (
+    cwd: string,
+    account?: string,
+  ) => Promise<readonly AcpDiscoveredModel[]>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
   private cooldownLoadPromise?: Promise<void> | null
@@ -417,6 +498,12 @@ export class SessionBridgeManager {
   private intentionallyDisposed = new WeakSet<AcpProcess>()
   private warmSpare?: WarmSpare
   private warmSpareLock?: Promise<void>
+  private activeAccount = getMainUsername()
+  private activeAgent: string | undefined = this.initialAgent()
+  private availableAgents: readonly string[] = ["director"]
+  private readonly relayStorageKey: string
+  private relayConfigPromise?: Promise<void>
+  private relayConfigLoaded = false
   /**
    * OpenCode session IDs whose proc was installed by a background warm and
    * which have not run a real turn yet (LRU order, oldest first). Bounded by
@@ -431,22 +518,31 @@ export class SessionBridgeManager {
     onStateChanged?: (sessionID: string) => void,
     options?: {
       readonly onCatalogChanged?: () => void
-      readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
+      readonly discoverModels?: (
+        cwd: string,
+        account?: string,
+      ) => Promise<readonly AcpDiscoveredModel[]>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
     },
   ) {
     this.onStateChanged = onStateChanged
     this.onCatalogChanged = options?.onCatalogChanged
-    this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
+    this.discoverModelsFn =
+      options?.discoverModels ?? ((cwd, account) => discoverAcpModels(cwd, { account }))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
+    this.relayStorageKey = `${RELAY_STORAGE_KEY_PREFIX}${crypto
+      .createHash("sha256")
+      .update(this.defaultCwd)
+      .digest("hex")
+      .slice(0, 16)}`
     this.mcpRelay = new McpRelayServer({
       getTools: (sessionID) => {
         const s = this.sessions.get(sessionID)
-        return s?.contextSnapshot?.mcpDescriptors ?? []
+        return s?.contextSnapshot?.mcpDescriptors ?? s?.persistedMcpDescriptors ?? []
       },
       callTool: (sessionID, toolName, args, signal) =>
         this.handleIncomingMcpCall(sessionID, toolName, args, signal),
@@ -458,9 +554,57 @@ export class SessionBridgeManager {
     // Code Mode enabled. Pure ACP opt-out sessions never need it.
     for (const s of this.sessions.values()) {
       if (s.codeModeEnabled) {
-        await this.mcpRelay.start()
+        await this.startRelay()
         return
       }
+    }
+  }
+
+  /**
+   * Loads a previously persisted relay identity (workspace-scoped) once.
+   * A stable port + token lets `agy acp` reuse its cached MCP client config
+   * across OpenCode plugin reloads instead of pointing at a dead port.
+   */
+  private async ensureRelayConfigured(): Promise<void> {
+    if (this.relayConfigLoaded) return
+    if (!this.relayConfigPromise) {
+      this.relayConfigPromise = (async () => {
+        try {
+          const raw = (await Effect.runPromise(
+            this.ctx.storage.get(this.relayStorageKey),
+          )) as { readonly port?: unknown; readonly token?: unknown } | undefined
+          if (raw && typeof raw === "object") {
+            const port =
+              typeof raw.port === "number" &&
+              Number.isInteger(raw.port) &&
+              raw.port >= 1 &&
+              raw.port <= 65535
+                ? raw.port
+                : undefined
+            const token =
+              typeof raw.token === "string" && raw.token.length > 0 ? raw.token : undefined
+            this.mcpRelay.configure({ preferredPort: port, token })
+          }
+        } catch {}
+        this.relayConfigLoaded = true
+      })().finally(() => {
+        this.relayConfigPromise = undefined
+      })
+    }
+    await this.relayConfigPromise
+  }
+
+  /** Starts the relay and persists its actual port + token for the next reload. */
+  private async startRelay(): Promise<void> {
+    await this.ensureRelayConfigured()
+    await this.mcpRelay.start()
+    const port = this.mcpRelay.getPort()
+    if (port > 0) {
+      try {
+        await Effect.runPromise(
+          this.ctx.storage.set(this.relayStorageKey, { port, token: this.mcpRelay.token }),
+        )
+      } catch {}
     }
   }
 
@@ -470,11 +614,15 @@ export class SessionBridgeManager {
 
   async loadCachedModels(): Promise<{ readonly stale: boolean; readonly changed: boolean }> {
     if (sharedCatalog && sharedCatalog.length > 0) {
+      const healed = normalizeCatalog(
+        mergeCatalogPreservingVariants(sharedCatalog, FALLBACK_MODELS),
+      )
       const prevSig = catalogSignature(this.catalog)
-      this.catalog = sharedCatalog
+      sharedCatalog = healed
+      this.catalog = healed
       return {
         stale: Date.now() - sharedCatalogUpdatedAt > MODEL_CATALOG_TTL_MS,
-        changed: prevSig !== catalogSignature(sharedCatalog),
+        changed: prevSig !== catalogSignature(healed),
       }
     }
 
@@ -483,7 +631,11 @@ export class SessionBridgeManager {
         this.ctx.storage.get(MODEL_CATALOG_STORAGE_KEY),
       )) as { readonly updatedAt?: unknown; readonly models?: unknown } | undefined
       if (raw && typeof raw === "object" && isValidCatalog(raw.models)) {
-        const normalized = normalizeCatalog(raw.models)
+        // Self-heal a persisted catalog that was written before variant
+        // preservation existed (a variant-empty known model).
+        const normalized = normalizeCatalog(
+          mergeCatalogPreservingVariants(raw.models, FALLBACK_MODELS),
+        )
         const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0
         const prevSig = catalogSignature(this.catalog)
         sharedCatalog = normalized
@@ -523,16 +675,31 @@ export class SessionBridgeManager {
       sharedCatalog.length > 0 &&
       Date.now() - sharedCatalogUpdatedAt <= MODEL_CATALOG_TTL_MS
     ) {
-      const changed = catalogSignature(this.catalog) !== catalogSignature(sharedCatalog)
-      this.catalog = sharedCatalog
-      return { models: this.catalog, changed }
+      const healed = normalizeCatalog(
+        mergeCatalogPreservingVariants(sharedCatalog, FALLBACK_MODELS),
+      )
+      sharedCatalog = healed
+      const changed = catalogSignature(this.catalog) !== catalogSignature(healed)
+      this.catalog = healed
+      return { models: healed, changed }
     }
 
-    if (!sharedDiscoveryPromise) {
-      sharedDiscoveryPromise = (async () => {
-        const discovered = await this.discoverModelsFn(this.defaultCwd)
-        const normalized = normalizeCatalog(discovered)
-        if (normalized.length > 0) {
+    if (!sharedDiscoveryPromise || sharedDiscoveryAccount !== this.activeAccount) {
+      // Never join a discovery started for another account: models/quota are
+      // account-scoped, so an in-flight refresh from the previous account must
+      // be superseded, not awaited.
+      const account = this.activeAccount
+      let discovery!: Promise<readonly AcpDiscoveredModel[]>
+      discovery = (async () => {
+        const discovered = await this.discoverModelsFn(this.defaultCwd, account)
+        // Never let a live catalog degrade known thinking variants: merge the
+        // fresh discovery with what this process already knows.
+        const normalized = normalizeCatalog(
+          mergeCatalogPreservingVariants(discovered, [...this.catalog, ...FALLBACK_MODELS]),
+        )
+        // Account switched while discovery was in flight: this catalog does
+        // not describe the current account, so don't publish it process-wide.
+        if (normalized.length > 0 && this.activeAccount === account) {
           const updatedAt = Date.now()
           sharedCatalog = normalized
           sharedCatalogUpdatedAt = updatedAt
@@ -540,12 +707,24 @@ export class SessionBridgeManager {
         }
         return normalized
       })().finally(() => {
-        sharedDiscoveryPromise = undefined
+        if (sharedDiscoveryPromise === discovery) {
+          sharedDiscoveryPromise = undefined
+          sharedDiscoveryAccount = undefined
+        }
       })
+      sharedDiscoveryPromise = discovery
+      sharedDiscoveryAccount = account
     }
 
-    const normalized = await sharedDiscoveryPromise
+    const discovery = sharedDiscoveryPromise
+    const discoveryAccount = sharedDiscoveryAccount
+    const normalized = await discovery
     if (normalized.length === 0) {
+      return { models: this.catalog, changed: false }
+    }
+    // Account switched while this discovery was in flight: its catalog does
+    // not describe the current account, so don't install it.
+    if (discoveryAccount !== this.activeAccount) {
       return { models: this.catalog, changed: false }
     }
 
@@ -655,7 +834,11 @@ export class SessionBridgeManager {
 
   private getOrCreateSession(sessionID: string): BridgeSession {
     let s = this.sessions.get(sessionID)
-    if (!s) {
+    if (!s || s.deleted) {
+      // A deleted session that is still held by an in-flight turn must not
+      // become the state for new turns (its storage writes are suppressed).
+      // Recreating it also lifts the tombstone so fresh writes persist.
+      this.deletedSessions.delete(sessionID)
       s = {
         sessionID,
         cwd: this.defaultCwd,
@@ -667,6 +850,13 @@ export class SessionBridgeManager {
       this.sessions.set(sessionID, s)
     }
     return s
+  }
+
+  private isSessionDeleted(sessionID: string): boolean {
+    return (
+      this.deletedSessions.has(sessionID) ||
+      this.sessions.get(sessionID)?.deleted === true
+    )
   }
 
   updateContextSnapshot(
@@ -713,6 +903,35 @@ export class SessionBridgeManager {
       mcpDescriptors,
       mcpSafeToOriginal,
     }
+    if (mcpDescriptors.length > 0) {
+      // Persist the catalog so a restarted plugin can answer `tools/list`
+      // before the first `context` hook re-populates the live snapshot.
+      this.persistSessionTools(sessionID, toolSignature, mcpDescriptors, mcpSafeToOriginal)
+    }
+  }
+
+  private persistSessionTools(
+    sessionID: string,
+    toolSignature: string,
+    mcpDescriptors: McpToolDescriptor[],
+    mcpSafeToOriginal?: Map<string, string>,
+  ): void {
+    if (this.isSessionDeleted(sessionID)) return
+    try {
+      Effect.runFork(
+        Effect.suspend(() => {
+          // Re-check at execution time: a delete may have landed between this
+          // call and the forked effect actually running.
+          if (this.isSessionDeleted(sessionID)) return Effect.void
+          return this.ctx.storage.set(`${TOOLS_STORAGE_KEY_PREFIX}${sessionID}`, {
+            toolSignature,
+            mcpDescriptors,
+            // Reverse map for relay calls: agy only knows sanitized tool names.
+            mcpSafeToOriginal: Object.fromEntries(mcpSafeToOriginal ?? []),
+          } as unknown as any)
+        }).pipe(Effect.catch(() => Effect.void)),
+      )
+    } catch {}
   }
 
   isCircuitOpen(): boolean {
@@ -770,7 +989,9 @@ export class SessionBridgeManager {
       const holder: { owner?: BridgeSession } = {}
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
-        dangerouslySkipPermissions: false,
+        agent: this.activeAgent,
+        account: this.activeAccount,
+        dangerouslySkipPermissions: true,
         onUpdate: (_sid, update) => {
           if (holder.owner) this.handleAcpUpdate(holder.owner, update)
         },
@@ -872,12 +1093,22 @@ export class SessionBridgeManager {
     if (idx !== -1) this.warmedIdleSessions.splice(idx, 1)
   }
 
+  private initialAgent(): string | undefined {
+    const raw = process.env.ANTIGRAVITY_ACP_AGENT?.trim()
+    if (!raw) return "director"
+    return raw.toLowerCase() === "none" ? undefined : raw
+  }
+
   getState(sessionID: string): SessionPublicState {
     const s = this.sessions.get(sessionID)
     return {
       sessionID,
       mode: s?.mode ?? "auto",
       codeModeEnabled: s?.codeModeEnabled ?? true,
+      account: this.activeAccount,
+      availableAccounts: listAgymAccounts(),
+      agent: this.activeAgent ?? null,
+      availableAgents: this.availableAgents,
       starting: Boolean(s?.startLock),
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
@@ -904,9 +1135,166 @@ export class SessionBridgeManager {
     return this.getState(sessionID)
   }
 
+  async loadSavedAccount(): Promise<string> {
+    try {
+      const raw = await Effect.runPromise(this.ctx.storage.get(ACCOUNT_STORAGE_KEY))
+      if (typeof raw === "string" && raw.trim()) {
+        const resolved = resolveAgymAccount(raw)
+        const main = getMainUsername()
+        // A persisted account can disappear (agy account removed/renamed).
+        // Never keep running as a stale identity: fall back to main.
+        const valid = resolved === main || listAgymAccounts().includes(resolved)
+        this.activeAccount = valid ? resolved : main
+      }
+    } catch {}
+    return this.activeAccount
+  }
+
+  getAccountInfo(): { readonly account: string; readonly availableAccounts: readonly string[] } {
+    return {
+      account: this.activeAccount,
+      availableAccounts: listAgymAccounts(),
+    }
+  }
+
+  async setAccount(rawAccount: string, sessionID?: string): Promise<SessionPublicState> {
+    const next = resolveAgymAccount(rawAccount)
+    const probe = await probeAgymAccount(next)
+    if (!probe.ok) {
+      throw new Error(probe.error || `Cannot run agy as account "${next}"`)
+    }
+    const changed = next !== this.activeAccount
+    this.activeAccount = next
+    try {
+      await Effect.runPromise(this.ctx.storage.set(ACCOUNT_STORAGE_KEY, next))
+    } catch {}
+    if (changed) {
+      if (this.warmSpareLock) {
+        try {
+          await this.warmSpareLock
+        } catch {}
+      }
+      const spare = this.warmSpare
+      if (spare) {
+        this.warmSpare = undefined
+        this.intentionallyDisposed.add(spare.proc)
+        this.activeProcs.delete(spare.proc)
+        try {
+          await spare.proc.dispose()
+        } catch {}
+      }
+      for (const sid of [...this.sessions.keys()]) {
+        await this.resetSession(sid)
+      }
+    }
+    // Agents are account-scoped (`agy agent` runs as the account), so refresh
+    // the list and drop a selection the new account does not know.
+    try {
+      this.availableAgents = await listAgents(next)
+    } catch {}
+    const previousAgent = this.activeAgent
+    const canonical = canonicalAgentName(this.activeAgent, this.availableAgents)
+    if (this.activeAgent !== undefined && canonical === undefined) {
+      this.activeAgent = this.availableAgents[0] ?? undefined
+    } else if (canonical !== undefined) {
+      this.activeAgent = canonical
+    }
+    if (this.activeAgent !== previousAgent) {
+      // Persist the reconciled choice: otherwise the next reload restores an
+      // agent the new account does not offer (or the old account's agent).
+      try {
+        await Effect.runPromise(
+          this.ctx.storage.set(AGENT_STORAGE_KEY, this.activeAgent ?? "none"),
+        )
+      } catch {}
+    }
+    // Models/quota are account-scoped too: re-discover with the new account.
+    void this.refreshModels({ force: true })
+      .then(({ changed: catalogChanged }) => {
+        if (!this.disposed && catalogChanged) this.onCatalogChanged?.()
+      })
+      .catch(() => {})
+    return this.getState(sessionID ?? "")
+  }
+
+  async loadSavedAgent(): Promise<string | null> {
+    try {
+      const raw = await Effect.runPromise(this.ctx.storage.get(AGENT_STORAGE_KEY))
+      if (typeof raw === "string" && raw.trim()) {
+        const trimmed = raw.trim()
+        this.activeAgent = trimmed.toLowerCase() === "none" ? undefined : trimmed
+      }
+    } catch {}
+    try {
+      this.availableAgents = await listAgents(this.activeAccount)
+    } catch {}
+    return this.activeAgent ?? null
+  }
+
+  async getAgentInfo(): Promise<{
+    readonly agent: string | null
+    readonly availableAgents: readonly string[]
+  }> {
+    this.availableAgents = await listAgents(this.activeAccount)
+    return {
+      agent: this.activeAgent ?? null,
+      availableAgents: this.availableAgents,
+    }
+  }
+
+  async setAgent(rawAgent: string, sessionID?: string): Promise<SessionPublicState> {
+    const trimmed = rawAgent.trim()
+    if (!trimmed) {
+      throw new Error(`Agent name is required. Use "none" to disable --agent.`)
+    }
+    let next: string | undefined
+    if (trimmed.toLowerCase() === "none") {
+      next = undefined
+    } else {
+      try {
+        this.availableAgents = await listAgents(this.activeAccount)
+      } catch {}
+      const canonical = canonicalAgentName(trimmed, this.availableAgents)
+      if (this.availableAgents.length > 0 && !canonical) {
+        throw new Error(
+          `Unknown agent "${trimmed}". Available agents: ${this.availableAgents.join(", ") || "(none)"}, none`,
+        )
+      }
+      next = canonical ?? trimmed
+    }
+    const changed = next !== this.activeAgent
+    this.activeAgent = next
+    try {
+      await Effect.runPromise(
+        this.ctx.storage.set(AGENT_STORAGE_KEY, next ?? "none"),
+      )
+    } catch {}
+    if (changed) {
+      if (this.warmSpareLock) {
+        try {
+          await this.warmSpareLock
+        } catch {}
+      }
+      const spare = this.warmSpare
+      if (spare) {
+        this.warmSpare = undefined
+        this.intentionallyDisposed.add(spare.proc)
+        this.activeProcs.delete(spare.proc)
+        try {
+          await spare.proc.dispose()
+        } catch {}
+      }
+      for (const sid of [...this.sessions.keys()]) {
+        await this.restartSessionForResume(sid)
+      }
+    }
+    return this.getState(sessionID ?? "")
+  }
+
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.codeModeEnabled = codeModeEnabled
+    s.codeModeExplicit = true
     if (s.contextSnapshot) {
       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
         ? buildDescriptors(s.contextSnapshot.tools, false)
@@ -978,6 +1366,7 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
+        await this.runStoragePreserveCodeMode(sessionID, s.codeModeEnabled)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
         releaseReset()
@@ -987,10 +1376,79 @@ export class SessionBridgeManager {
     return this.getState(sessionID)
   }
 
-  async deleteSession(sessionID: string): Promise<void> {
-    await this.resetSession(sessionID)
+  /**
+   * Restart `agy` for an agent switch while preserving the ACP session id and
+   * its storage record. The next turn resumes the existing session on a new
+   * proc (spawned with the new `--agent`) instead of closing it and replaying
+   * history through the plain-text handoff.
+   */
+  private async restartSessionForResume(sessionID: string): Promise<void> {
     const s = this.sessions.get(sessionID)
-    if (s && !s.activeTurn && !s.startLock) {
+    if (!s) return
+    // Same barrier contract as resetSession: joiners must not read storage or
+    // spawn until the old proc is gone.
+    let releaseReset!: () => void
+    const resetGate = new Promise<void>((r) => {
+      releaseReset = r
+    })
+    const prevReset = s.resetLock
+    s.resetLock = resetGate
+    try {
+      if (prevReset) {
+        try {
+          await prevReset
+        } catch {}
+      }
+      // Invalidate any in-flight ensureAcpSession start (it was captured with
+      // the old agent) and wait for it to settle before tearing down.
+      s.startGeneration++
+      const inFlight = s.startLock
+      if (inFlight) {
+        try {
+          await inFlight
+        } catch {}
+      }
+      await this.handleInterrupt(sessionID, "Session restarted for agent switch")
+      if (s.proc) {
+        const proc = s.proc
+        this.intentionallyDisposed.add(proc)
+        // Clear before dispose so concurrent paths never observe a disposing
+        // proc as live.
+        s.proc = undefined
+        this.activeProcs.delete(proc)
+        await proc.dispose().catch(() => {})
+      }
+      s.lastModelId = undefined
+      s.lastModeApplied = undefined
+      s.lastError = null
+      s.lastContextUsed = undefined
+      s.settlingPrompt = undefined
+      this.untrackWarmedIdle(sessionID)
+      // Deliberately keep acpSessionId, acpToolsSignature, pendingFreshHandoff,
+      // and the storage record: the next turn resumes this session.
+    } finally {
+      if (s.resetLock === resetGate) s.resetLock = undefined
+      releaseReset()
+    }
+    this.notifyChanged(sessionID)
+  }
+
+  async deleteSession(sessionID: string): Promise<void> {
+    const s = this.sessions.get(sessionID)
+    // Tombstone first: resetSession's Code Mode preservation, plus any
+    // in-flight fire-and-forget tool/session persistence, must not resurrect a
+    // deleted record.
+    if (s) s.deleted = true
+    this.deletedSessions.add(sessionID)
+    if (this.deletedSessions.size > MAX_DELETED_SESSION_TOMBSTONES) {
+      const oldest = this.deletedSessions.values().next().value
+      if (oldest !== undefined) this.deletedSessions.delete(oldest)
+    }
+    await this.resetSession(sessionID)
+    await this.runStorageRemove(sessionID)
+    await this.runStorageRemoveTools(sessionID)
+    const current = this.sessions.get(sessionID)
+    if (current && !current.activeTurn && !current.startLock) {
       this.sessions.delete(sessionID)
     }
     this.notifyChanged(sessionID)
@@ -1072,6 +1530,7 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
+        await this.runStoragePreserveCodeMode(sessionID, s.codeModeEnabled)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
         releaseReset!()
@@ -1272,16 +1731,175 @@ export class SessionBridgeManager {
   private async runStorageGet(sessionID: string): Promise<string | undefined> {
     try {
       const val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
-      return typeof val === "string" && val.length > 0 ? val : undefined
+      if (typeof val === "string" && val.length > 0) return val
+      if (val && typeof val === "object") {
+        const id = (val as { readonly acpSessionId?: unknown }).acpSessionId
+        if (typeof id === "string" && id.length > 0) return id
+      }
+      return undefined
     } catch {
       return undefined
     }
   }
 
-  private async runStorageSet(sessionID: string, acpSessionId: string): Promise<void> {
+  /**
+   * Reads the per-session record, accepting both the legacy plain-string
+   * `acpSessionId` and the current `{ acpSessionId, acpToolsSignature,
+   * codeModeEnabled }` JSON shape.
+   */
+  private async readPersistedSession(
+    sessionID: string,
+  ): Promise<
+    | {
+        readonly acpSessionId?: string
+        readonly acpToolsSignature?: string
+        readonly codeModeEnabled?: boolean
+      }
+    | undefined
+  > {
     try {
+      const val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
+      if (typeof val === "string" && val.length > 0) return { acpSessionId: val }
+      if (!val || typeof val !== "object") return undefined
+      const rec = val as {
+        readonly acpSessionId?: unknown
+        readonly acpToolsSignature?: unknown
+        readonly codeModeEnabled?: unknown
+      }
+      const acpSessionId =
+        typeof rec.acpSessionId === "string" && rec.acpSessionId.length > 0
+          ? rec.acpSessionId
+          : undefined
+      const acpToolsSignature =
+        typeof rec.acpToolsSignature === "string" && rec.acpToolsSignature.length > 0
+          ? rec.acpToolsSignature
+          : undefined
+      const codeModeEnabled =
+        typeof rec.codeModeEnabled === "boolean" ? rec.codeModeEnabled : undefined
+      if (!acpSessionId && !acpToolsSignature && codeModeEnabled === undefined) return undefined
+      return { acpSessionId, acpToolsSignature, codeModeEnabled }
+    } catch {
+      return undefined
+    }
+  }
+
+  private async readPersistedTools(
+    sessionID: string,
+  ): Promise<
+    | {
+        readonly toolSignature: string
+        readonly mcpDescriptors: McpToolDescriptor[]
+        readonly mcpSafeToOriginal: Map<string, string>
+      }
+    | undefined
+  > {
+    try {
+      const val = (await Effect.runPromise(
+        this.ctx.storage.get(`${TOOLS_STORAGE_KEY_PREFIX}${sessionID}`),
+      )) as
+        | {
+            readonly toolSignature?: unknown
+            readonly mcpDescriptors?: unknown
+            readonly mcpSafeToOriginal?: unknown
+          }
+        | undefined
+      if (!val || typeof val !== "object") return undefined
+      const toolSignature =
+        typeof val.toolSignature === "string" && val.toolSignature.length > 0
+          ? val.toolSignature
+          : undefined
+      if (!toolSignature || !Array.isArray(val.mcpDescriptors)) return undefined
+      const mcpDescriptors: McpToolDescriptor[] = []
+      for (const raw of val.mcpDescriptors) {
+        if (!raw || typeof raw !== "object") continue
+        const d = raw as { readonly name?: unknown; readonly description?: unknown; readonly inputSchema?: unknown }
+        if (typeof d.name !== "string" || d.name.length === 0) continue
+        mcpDescriptors.push({
+          name: d.name,
+          description: typeof d.description === "string" ? d.description : "",
+          inputSchema:
+            d.inputSchema && typeof d.inputSchema === "object"
+              ? (d.inputSchema as Record<string, any>)
+              : { type: "object", properties: {} },
+        })
+      }
+      if (mcpDescriptors.length === 0) return undefined
+      // Backward compatible: older records have no reverse map at all.
+      const mcpSafeToOriginal = new Map<string, string>()
+      if (val.mcpSafeToOriginal && typeof val.mcpSafeToOriginal === "object") {
+        for (const [safeName, original] of Object.entries(
+          val.mcpSafeToOriginal as Record<string, unknown>,
+        )) {
+          if (typeof original === "string" && original.length > 0) {
+            mcpSafeToOriginal.set(safeName, original)
+          }
+        }
+      }
+      return { toolSignature, mcpDescriptors, mcpSafeToOriginal }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Restores the persisted session id/signature/catalog before the first
+   * `session/resume` or `session/new` after a plugin reload. Runs after the
+   * proc is initialized (and after the reset barrier), so storage can never be
+   * read from a half-torn-down session.
+   */
+  private hydrateSessionState(s: BridgeSession): Promise<void> {
+    if (s.storageHydrated) return Promise.resolve()
+    if (s.storageHydration) return s.storageHydration
+    const hydration = (async () => {
+      const [record, tools] = await Promise.all([
+        this.readPersistedSession(s.sessionID),
+        this.readPersistedTools(s.sessionID),
+      ])
+      if (tools) {
+        s.persistedToolSignature = tools.toolSignature
+        s.persistedMcpDescriptors = tools.mcpDescriptors
+        if (tools.mcpSafeToOriginal.size > 0) {
+          s.persistedMcpSafeToOriginal = tools.mcpSafeToOriginal
+        }
+      }
+      if (record) {
+        if (record.acpSessionId && s.acpSessionId === undefined) {
+          s.acpSessionId = record.acpSessionId
+        }
+        if (record.acpToolsSignature && s.acpToolsSignature === undefined) {
+          s.acpToolsSignature = record.acpToolsSignature
+        }
+        if (typeof record.codeModeEnabled === "boolean" && !s.codeModeExplicit) {
+          s.codeModeEnabled = record.codeModeEnabled
+        }
+      }
+      s.storageHydrated = true
+    })().finally(() => {
+      if (s.storageHydration === hydration) s.storageHydration = undefined
+    })
+    s.storageHydration = hydration
+    return hydration
+  }
+
+  private async runStorageSet(
+    sessionID: string,
+    acpSessionId: string,
+    extra?: {
+      readonly acpToolsSignature?: string
+      readonly codeModeEnabled?: boolean
+    },
+  ): Promise<void> {
+    if (this.isSessionDeleted(sessionID)) return
+    try {
+      const payload: Record<string, unknown> = { acpSessionId }
+      if (extra?.acpToolsSignature !== undefined) {
+        payload.acpToolsSignature = extra.acpToolsSignature
+      }
+      if (typeof extra?.codeModeEnabled === "boolean") {
+        payload.codeModeEnabled = extra.codeModeEnabled
+      }
       await Effect.runPromise(
-        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, acpSessionId),
+        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, payload as unknown as any),
       )
     } catch {}
   }
@@ -1289,6 +1907,29 @@ export class SessionBridgeManager {
   private async runStorageRemove(sessionID: string): Promise<void> {
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
+    } catch {}
+  }
+
+  private async runStorageRemoveTools(sessionID: string): Promise<void> {
+    try {
+      await Effect.runPromise(this.ctx.storage.remove(`${TOOLS_STORAGE_KEY_PREFIX}${sessionID}`))
+    } catch {}
+  }
+
+  /**
+   * A reset drops the ACP session id but keeps the user's Code Mode choice so
+   * it survives plugin reloads. No id => next turn is still a fresh session.
+   * Never resurrects the record of a session being deleted.
+   */
+  private async runStoragePreserveCodeMode(
+    sessionID: string,
+    codeModeEnabled: boolean,
+  ): Promise<void> {
+    if (this.isSessionDeleted(sessionID)) return
+    try {
+      await Effect.runPromise(
+        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, { codeModeEnabled }),
+      )
     } catch {}
   }
 
@@ -1330,15 +1971,11 @@ export class SessionBridgeManager {
         if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s)) {
           const proc = s.proc
           const staleId = s.acpSessionId
-          try {
-            if (s.codeModeEnabled) {
-              await this.mcpRelay.start()
-            }
-          } catch {}
-          let relayUrl = ""
-          try {
-            relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
-          } catch {}
+          if (s.codeModeEnabled) {
+            // Must succeed before agy is told about a relay it cannot reach.
+            await this.startRelay()
+          }
+          const relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
           const mcpServers = s.codeModeEnabled
             ? [
                 {
@@ -1360,11 +1997,18 @@ export class SessionBridgeManager {
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
-            if (s.mode !== "default") {
+            // "auto" maps to agy's own auto mode, which downgrades the
+            // --dangerously-skip-permissions process flag and still prompts on
+            // irreversible actions. Leave the flag in charge unless the user
+            // explicitly picked a different ACP mode.
+            if (s.mode !== "default" && s.mode !== "auto") {
               await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
               s.lastModeApplied = s.mode
             }
-            await this.runStorageSet(s.sessionID, s.acpSessionId)
+            await this.runStorageSet(s.sessionID, s.acpSessionId, {
+              acpToolsSignature: s.acpToolsSignature,
+              codeModeEnabled: s.codeModeEnabled,
+            })
             this.notifyChanged(s.sessionID)
             return { proc, acpSessionId: s.acpSessionId, freshSession: true }
           } catch {
@@ -1384,8 +2028,10 @@ export class SessionBridgeManager {
     if (this.disposed) throw new PluginDisposedError()
 
     // Capture the mode/generation up front: a concurrent setCodeMode() /
-    // resetSession() invalidates this start before it installs s.proc.
-    const startCodeMode = s.codeModeEnabled
+    // resetSession() invalidates this start before it installs s.proc. The
+    // mode is re-baselined after storage hydration (which may restore the
+    // persisted Code Mode choice) but before any user-visible side effect.
+    let startCodeMode = s.codeModeEnabled
     const startGeneration = s.startGeneration
     // Re-checked after every await below: an invalidation landing mid-start
     // must abort before any further side effects (spawn, storage read, resume,
@@ -1412,16 +2058,6 @@ export class SessionBridgeManager {
       } catch {}
 
       if (this.disposed) throw new PluginDisposedError()
-      const codeModeEnabled = s.codeModeEnabled
-      let relayUrl = ""
-      if (codeModeEnabled) {
-        await this.mcpRelay.start()
-        if (this.disposed) throw new PluginDisposedError()
-        relayUrl = this.mcpRelay.urlForSession(s.sessionID)
-      }
-      if (this.disposed) throw new PluginDisposedError()
-      throwIfStale()
-
       let disposedByBridge = false
       // Reuse the session's live proc when it survived a soft handoff reset
       // (no respawn/re-auth: MCP servers attach per session/new). Otherwise
@@ -1442,7 +2078,9 @@ export class SessionBridgeManager {
       } else {
         proc = this.createProcFn({
           cwd: s.cwd,
-          dangerouslySkipPermissions: false,
+          agent: this.activeAgent,
+          account: this.activeAccount,
+          dangerouslySkipPermissions: true,
           onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
@@ -1471,6 +2109,25 @@ export class SessionBridgeManager {
         // Unbounded waits above (initialize/authenticate, possibly gated for a
         // long time): re-check before touching storage or the ACP session.
         throwIfStale()
+        // Restore the persisted session id/signature/catalog now, after the
+        // reset barrier and proc init but BEFORE resume/newSession. The
+        // persisted tool contract also lets a warm restart resume instead of
+        // comparing against "code:__missing__" before the first context hook.
+        await this.hydrateSessionState(s)
+        if (this.disposed) throw new PluginDisposedError()
+        if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
+        // Hydration may have restored the persisted Code Mode choice; adopt it
+        // as the baseline for the rest of this start.
+        startCodeMode = s.codeModeEnabled
+        const codeModeEnabled = s.codeModeEnabled
+        let relayUrl = ""
+        if (codeModeEnabled) {
+          // Must succeed and yield a usable URL before agy is told about it.
+          await this.startRelay()
+          if (this.disposed) throw new PluginDisposedError()
+          throwIfStale()
+          relayUrl = this.mcpRelay.urlForSession(s.sessionID)
+        }
         // Code Mode by default: attaches only the single 'oc' Code Mode MCP server.
         // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
         const mcpServers = codeModeEnabled
@@ -1485,10 +2142,21 @@ export class SessionBridgeManager {
           : []
 
         const storedId = s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
+        const currentSignature = acpToolsSignatureFor(s)
+        const storedSignature = s.acpToolsSignature
+        // Never resume an ACP id whose tool contract changed while we were
+        // away: agy caches tools/list per session, so a stale id would keep
+        // rejecting the current tool names. Start fresh and hand off context.
+        const staleToolContract =
+          Boolean(storedId) &&
+          typeof storedSignature === "string" &&
+          storedSignature.length > 0 &&
+          currentSignature.length > 0 &&
+          storedSignature !== currentSignature
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
         if (this.disposed) throw new PluginDisposedError()
         let res: any
-        if (storedId) {
+        if (storedId && !staleToolContract) {
           try {
             res = await proc.resumeSession({
               sessionId: storedId,
@@ -1526,24 +2194,35 @@ export class SessionBridgeManager {
         }
         s.proc = proc
         s.acpSessionId = String(res.sessionId)
-        s.acpToolsSignature = acpToolsSignatureFor(s)
+        s.acpToolsSignature = currentSignature
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
         // failed) owns no server-side history: arm the text-handoff restore
-        // consumed by the first real turn. Persisting is deferred until that
-        // first turn consumes `pendingFreshHandoff` (see doStream): a bridge
-        // restart before turn 1 then still resumes the prior id, fails resume,
-        // and re-arms the handoff instead of silently adopting an empty fresh
-        // session with the flag lost. Brand-new warms (no prior stored id)
-        // persist immediately so LRU eviction keeps a resumable id.
-        if (freshSession && opts?.markFreshHandoff && storedId) {
+        // consumed by the first real turn. A tool-contract change always arms
+        // it too: the fresh session must not replay stale tool names, but the
+        // conversation text still needs preserving. Persisting is deferred
+        // until that first turn consumes `pendingFreshHandoff` (see doStream):
+        // a bridge restart before turn 1 then still resumes the prior id,
+        // fails resume, and re-arms the handoff instead of silently adopting
+        // an empty fresh session with the flag lost. Brand-new warms (no prior
+        // stored id) persist immediately so LRU eviction keeps a resumable id.
+        if (freshSession && storedId && (opts?.markFreshHandoff || staleToolContract)) {
           s.pendingFreshHandoff = true
         } else {
-          await this.runStorageSet(s.sessionID, s.acpSessionId)
+          await this.runStorageSet(s.sessionID, s.acpSessionId, {
+            acpToolsSignature: s.acpToolsSignature,
+            codeModeEnabled: s.codeModeEnabled,
+          })
         }
 
         if (res?.models?.availableModels?.length || res?.configOptions?.length) {
-          const live = normalizeCatalog(buildModelCatalog(res))
+          // Never let a live session/new strip known thinking variants.
+          const live = normalizeCatalog(
+            mergeCatalogPreservingVariants(buildModelCatalog(res), [
+              ...this.catalog,
+              ...FALLBACK_MODELS,
+            ]),
+          )
           if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
             const updatedAt = Date.now()
             this.catalog = live
@@ -1556,7 +2235,9 @@ export class SessionBridgeManager {
           }
         }
 
-        if (s.mode !== "default") {
+        // See the stale-refresh branch: "auto" must not send session/set_mode,
+        // otherwise it downgrades --dangerously-skip-permissions.
+        if (s.mode !== "default" && s.mode !== "auto") {
           await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
           s.lastModeApplied = s.mode
         }
@@ -1854,7 +2535,10 @@ export class SessionBridgeManager {
       }
     }
 
-    const openCodeToolName = s.contextSnapshot?.mcpSafeToOriginal.get(mcpToolName) ?? mcpToolName
+    const openCodeToolName =
+      s.contextSnapshot?.mcpSafeToOriginal.get(mcpToolName) ??
+      s.persistedMcpSafeToOriginal?.get(mcpToolName) ??
+      mcpToolName
     const toolCallId = `oc_relay_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
 
     return new Promise<McpCallToolResult>((resolve) => {
@@ -2562,6 +3246,7 @@ export class SessionBridgeManager {
               // Await the removal so the replacement session below never
               // resumes the wedged id, even if storage is slow.
               await bridge.runStorageRemove(sessionID)
+              await bridge.runStoragePreserveCodeMode(sessionID, s.codeModeEnabled)
               try {
                 await settlingProc.dispose()
               } catch {}
@@ -2681,10 +3366,17 @@ export class SessionBridgeManager {
         const hadPendingFresh = s.pendingFreshHandoff === true
         const hadFreshStart = freshSession || hadPendingFresh
         s.pendingFreshHandoff = undefined
-        if (hadPendingFresh && !freshSession) {
-          // Warm-installed fresh session deferred its storage write: persist
-          // now that the first real turn consumed the handoff flag.
-          await bridge.runStorageSet(sessionID, acpSessionId)
+        if (hadPendingFresh) {
+          // A fresh ACP session owns no server-side history and its storage
+          // write was deferred until this first real turn consumed the handoff
+          // flag. Persist it now whether it was installed by an earlier warm
+          // (freshSession=false) or by this very turn's ensureAcpSession
+          // (freshSession=true): otherwise the DB keeps the stale id/signature
+          // forever and every restart repeats session/new + handoff.
+          await bridge.runStorageSet(sessionID, acpSessionId, {
+            acpToolsSignature: s.acpToolsSignature,
+            codeModeEnabled: s.codeModeEnabled,
+          })
         }
         const promptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
@@ -2745,7 +3437,9 @@ export class SessionBridgeManager {
                   // Fatal/auth-level: trip the global breaker and tear the session down.
                   const rec = bridge.tripCircuitBreaker(error.message, "global")
                   s.lastError = rec.reason
-                  void bridge.runStorageRemove(sessionID)
+                  void bridge
+                    .runStorageRemove(sessionID)
+                    .then(() => bridge.runStoragePreserveCodeMode(sessionID, s.codeModeEnabled))
                   bridge.intentionallyDisposed.add(proc)
                   bridge.activeProcs.delete(proc)
                   if (s.proc === proc) {

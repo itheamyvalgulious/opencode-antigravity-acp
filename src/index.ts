@@ -71,6 +71,8 @@ export default Plugin.define({
       yield* Effect.addFinalizer(() => Effect.promise(() => bridge.disposeAll()))
 
       const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels())
+      yield* Effect.promise(() => bridge.loadSavedAccount())
+      yield* Effect.promise(() => bridge.loadSavedAgent())
 
       yield* ctx.provider.transform((editor) => {
         if (editor.get(ACP_PROVIDER_ID as any)) {
@@ -183,6 +185,20 @@ export default Plugin.define({
           }
           return Effect.promise(() => bridge.setCodeMode(sessionID, codeModeEnabled))
         },
+        setAccount: (input) => {
+          const { sessionID, account } = input as {
+            sessionID?: string
+            account: string
+          }
+          return Effect.promise(() => bridge.setAccount(account, sessionID))
+        },
+        setAgent: (input) => {
+          const { sessionID, agent } = input as {
+            sessionID?: string
+            agent: string
+          }
+          return Effect.promise(() => bridge.setAgent(agent, sessionID))
+        },
         resetSession: (input) => {
           const { sessionID } = input as { sessionID: string }
           return Effect.promise(() => bridge.resetSession(sessionID))
@@ -197,6 +213,97 @@ export default Plugin.define({
             yield* ctx.provider.reload()
             return { modelCount: models.length }
           }).pipe(Effect.orDie),
+      })
+
+      yield* ctx.command.transform((editor) => {
+        editor.add({
+          name: "agy-account",
+          description:
+            "View or switch the agym account used by Antigravity ACP (e.g. /agy-account [ithea|0|agy1|1|agy2|2])",
+          execute: (input) =>
+            Effect.gen(function* () {
+              const arg = (input.prompt?.text ?? "").trim()
+              if (!arg) {
+                const info = bridge.getAccountInfo()
+                yield* ctx.session
+                  .synthetic({
+                    sessionID: input.sessionID,
+                    text: `Current Antigravity ACP account: **${info.account}** (available: ${info.availableAccounts.join(", ")}). Use \`/agy-account <name|index>\` to switch.`,
+                    resume: false,
+                  })
+                  .pipe(Effect.catch(() => Effect.void))
+                return
+              }
+              const result = yield* Effect.promise(async () => {
+                try {
+                  const res = await bridge.setAccount(arg, input.sessionID)
+                  return {
+                    ok: true as const,
+                    text: `Switched Antigravity ACP account to **${res.account}** (available: ${res.availableAccounts.join(", ")}). Session reset so the next turn uses ${res.account}.`,
+                  }
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err)
+                  return {
+                    ok: false as const,
+                    text: `Failed to switch Antigravity ACP account to "${arg}": ${msg}`,
+                  }
+                }
+              })
+              yield* ctx.session
+                .synthetic({
+                  sessionID: input.sessionID,
+                  text: result.text,
+                  resume: false,
+                })
+                .pipe(Effect.catch(() => Effect.void))
+            }),
+        })
+        editor.add({
+          name: "agy-agent",
+          description:
+            "View or switch the agy agent used by Antigravity ACP (e.g. /agy-agent [director|none])",
+          execute: (input) =>
+            Effect.gen(function* () {
+              const arg = (input.prompt?.text ?? "").trim()
+              if (!arg) {
+                const info = yield* Effect.promise(() => bridge.getAgentInfo())
+                const current = info.agent ?? "none (no --agent flag)"
+                const available = [...info.availableAgents, "none"].join(", ")
+                yield* ctx.session
+                  .synthetic({
+                    sessionID: input.sessionID,
+                    text: `Current Antigravity ACP agent: **${current}** (available: ${available}). Use \`/agy-agent <name|none>\` to switch.`,
+                    resume: false,
+                  })
+                  .pipe(Effect.catch(() => Effect.void))
+                return
+              }
+              const result = yield* Effect.promise(async () => {
+                try {
+                  const res = await bridge.setAgent(arg, input.sessionID)
+                  const applied = res.agent ?? "none (no --agent flag)"
+                  const available = [...res.availableAgents, "none"].join(", ")
+                  return {
+                    ok: true as const,
+                    text: `Switched Antigravity ACP agent to **${applied}** (available: ${available}). agy will restart on the next turn and resume the session with ${applied}.`,
+                  }
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err)
+                  return {
+                    ok: false as const,
+                    text: `Failed to switch Antigravity ACP agent to "${arg}": ${msg}`,
+                  }
+                }
+              })
+              yield* ctx.session
+                .synthetic({
+                  sessionID: input.sessionID,
+                  text: result.text,
+                  resume: false,
+                })
+                .pipe(Effect.catch(() => Effect.void))
+            }),
+        })
       })
 
       if (cacheStatus.stale) {

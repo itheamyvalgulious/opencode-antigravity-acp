@@ -114,7 +114,7 @@ After restarting the OpenCode service, press `Ctrl+R` in OpenCode Desktop (if al
 When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above the composer:
 
 - **Approval mode:**
-  - `Auto` — Approves edits and shell commands automatically.
+  - `Auto` — Skips all permission prompts (`--dangerously-skip-permissions`).
   - `Accept edits` — Approves file edits; prompts before shell commands.
   - `Ask` — Prompts before file edits and shell commands.
   - `Plan` — Creates a plan before executing changes.
