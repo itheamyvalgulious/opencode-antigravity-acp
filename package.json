@@ -25,11 +25,13 @@
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./src/rpc.ts",
+    "./tui": "./tui.ts",
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "files": [
     "src",
     "dist",
+    "tui.ts",
     "README.md",
     "LICENSE"
   ],

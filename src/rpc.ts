@@ -1,4 +1,4 @@
-import { Rpc } from "@opencode/plugin/rpc"
+import type { Rpc } from "@opencode/plugin/rpc"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -68,7 +68,7 @@ const stateSchema = {
   additionalProperties: false,
 } as const
 
-export const AcpRpc = Rpc.define({
+export const AcpRpc = {
   id: "antigravity-acp",
   methods: {
     getState: {
@@ -123,6 +123,24 @@ export const AcpRpc = Rpc.define({
       },
       output: stateSchema,
     },
+    listAgents: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          agents: { type: "array", items: { type: "string" } },
+          defaultAgent: { anyOf: [{ type: "string" }, { type: "null" }] },
+        },
+        required: ["agents", "defaultAgent"],
+        additionalProperties: false,
+      },
+    },
     resetSession: {
       input: sessionIdSchema,
       output: stateSchema,
@@ -153,5 +171,20 @@ export const AcpRpc = Rpc.define({
       },
     },
   },
-  events: {},
-})
+  events: {
+    updated: {
+      schema: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          agent: { anyOf: [{ type: "string" }, { type: "null" }] },
+          mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+          connected: { type: "boolean" },
+          busy: { type: "boolean" },
+        },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+    },
+  },
+} as const satisfies Rpc.PortableDefinition

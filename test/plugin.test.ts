@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { Effect, Stream } from "effect"
 import acpPlugin from "../src/index.js"
+import { buildShellEchoCommand, formatAcpStatusLine, paletteOf, shellQuote } from "../tui.ts"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
@@ -38,6 +39,8 @@ import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import {
   SessionBridgeManager,
+  isRelayedOcCall,
+  isShadowedToolName,
   quotaBucketForModel,
   resetSharedCatalogForTests,
 } from "../src/session-bridge.js"
@@ -2385,22 +2388,28 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     openInit()
     await new Promise((r) => setTimeout(r, 50))
     // The stale start disposed itself; the retry is parked on the reset
-    // barrier — no second spawn, and storage hasn't been read yet.
+    // barrier: exactly one spawn, and nothing reads storage while the reset
+    // cleanup is still in flight.
+    const removeStartIdx = events.indexOf(`remove-start:${SESSION_KEY}`)
+    expect(removeStartIdx).toBeGreaterThanOrEqual(0)
     expect(factoryCalls.length).toBe(1)
     expect(factoryCalls[0].disposed).toBe(true)
-    expect(events.filter((e) => e === `get:${SESSION_KEY}`).length).toBe(0)
-    expect(events).toContain(`remove-start:${SESSION_KEY}`)
-    // Release cleanup; the retry may now read storage and spawn fresh.
+    expect(events.slice(removeStartIdx).filter((e) => e === `get:${SESSION_KEY}`)).toHaveLength(0)
+    // Release cleanup; the retry may now spawn fresh.
     releaseRemove()
     const ensured = await startP
     await resetP
     expect(factoryCalls.length).toBe(2)
     expect(ensured.proc).toBe(factoryCalls[1])
     expect((bridge as any).getOrCreateSession(SESSION_ID).proc).toBe(factoryCalls[1])
-    const readIdx = events.findIndex((e) => e === `get:${SESSION_KEY}`)
     const removeEndIdx = events.indexOf(`remove-end:${SESSION_KEY}`)
     expect(removeEndIdx).toBeGreaterThanOrEqual(0)
-    expect(readIdx).toBeGreaterThan(removeEndIdx)
+    // Nothing reads the record while the reset cleanup is in flight: the
+    // retry's own read (the surviving ACP id it resumes) happens only after
+    // the barrier releases.
+    expect(
+      events.slice(removeStartIdx, removeEndIdx).filter((e) => e === `get:${SESSION_KEY}`),
+    ).toHaveLength(0)
     await bridge.disposeAll()
   })
 
@@ -3748,7 +3757,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
 })
 
 describe("set_timer filtering & agym account resolution", () => {
-  test("hides set_timer from relayed MCP tools while preserving extended_subagent tools", () => {
+  test("hides set_timer from relayed MCP tools while preserving native subagent tools", () => {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
     bridge.updateContextSnapshot("ses-tools", {
       systemText: "",
@@ -3759,12 +3768,12 @@ describe("set_timer filtering & agym account resolution", () => {
         webfetch: { description: "webfetch", input: { type: "object", properties: {} } },
         searxng_web_search: { description: "searxng", input: { type: "object", properties: {} } },
         crawl4ai_crawl: { description: "crawl4ai", input: { type: "object", properties: {} } },
-        spawn: { description: "spawn", input: { type: "object", properties: {} } },
-        swarm: { description: "swarm", input: { type: "object", properties: {} } },
+        // OpenCode's native async subagent is relayed: agy uses it to spawn
+        // agy-<name> children instead of the removed extended-subagent spawn.
+        subagent: { description: "subagent", input: { type: "object", properties: {} } },
         agent_list: { description: "list", input: { type: "object", properties: {} } },
         agent_read: { description: "read", input: { type: "object", properties: {} } },
         agent_send: { description: "send", input: { type: "object", properties: {} } },
-        agent_interrupt: { description: "interrupt", input: { type: "object", properties: {} } },
         agent_stop: { description: "stop", input: { type: "object", properties: {} } },
         broadcast: { description: "broadcast", input: { type: "object", properties: {} } },
         allow_peer_messaging: { description: "peer", input: { type: "object", properties: {} } },
@@ -3772,17 +3781,15 @@ describe("set_timer filtering & agym account resolution", () => {
       },
     })
     const st = bridge.getState("ses-tools")
-    expect(st.relayedToolCount).toBe(10)
+    expect(st.relayedToolCount).toBe(8)
     // Verify via McpRelayServer handlers by inspecting getTools through a second call
     const descs = (bridge as any).sessions.get("ses-tools").contextSnapshot.mcpDescriptors
     const relayedNames = descs.map((d: any) => d.name)
     expect(relayedNames).not.toContain("set_timer")
-    expect(relayedNames).toContain("spawn")
-    expect(relayedNames).toContain("swarm")
+    expect(relayedNames).toContain("subagent")
     expect(relayedNames).toContain("agent_list")
     expect(relayedNames).toContain("agent_read")
     expect(relayedNames).toContain("agent_send")
-    expect(relayedNames).toContain("agent_interrupt")
     expect(relayedNames).toContain("agent_stop")
     expect(relayedNames).toContain("broadcast")
     expect(relayedNames).toContain("allow_peer_messaging")
@@ -3854,11 +3861,15 @@ describe("SessionBridgeManager account & agent selection", () => {
       expect(st.agent).toBe("reviewer")
       expect(st.availableAgents).toEqual(["director", "reviewer"])
 
-      // Persisted for the next process lifetime.
+      // The choice is per-session: it lives in the session record, so a
+      // reload restores it without touching the manager-wide default.
+      const record = (ctx as any).__store.get("antigravity-acp:session:ses-agent-1")
+      expect(record?.agent).toBe("reviewer")
       const reloaded = new SessionBridgeManager(ctx, "/tmp/acp-test-dir")
-      expect(await reloaded.loadSavedAgent()).toBe("reviewer")
+      expect((await reloaded.getStateHydrated("ses-agent-1")).agent).toBe("reviewer")
+      expect(await reloaded.loadSavedAgent()).toBe("director")
 
-      await bridge.warmSession("")
+      await bridge.warmSession("ses-agent-1")
       await waitFor(() => optionsSeen.length > 0)
       expect(optionsSeen[0].agent).toBe("reviewer")
 
@@ -3880,7 +3891,9 @@ describe("SessionBridgeManager account & agent selection", () => {
       const st = await bridge.setAgent("None", "ses-agent-2")
       expect(st.agent).toBeNull()
 
-      await bridge.warmSession("")
+      // Per-session override: the session spawns without `--agent`, while the
+      // manager-wide default is untouched.
+      await bridge.warmSession("ses-agent-2")
       await waitFor(() => optionsSeen.length > 0)
       expect(optionsSeen[0].agent).toBeUndefined()
 
@@ -3965,14 +3978,17 @@ describe("SessionBridgeManager account & agent selection", () => {
     return fake
   }
 
-  function turn(bridge: SessionBridgeManager, sessionID: string, text: string) {
+  function turn(bridge: SessionBridgeManager, sessionID: string, text: string, agent?: string) {
     return bridge.createLanguageModel("gemini-4-hydrogen").doStream({
       prompt: [{ role: "user", content: [{ type: "text", text }] }],
-      headers: { "x-opencode-session-id": sessionID },
+      headers: {
+        "x-opencode-session-id": sessionID,
+        ...(agent === undefined ? {} : { "x-opencode-agent": agent }),
+      },
     } as any)
   }
 
-  test("setAgent on a live session restarts agy, resumes the same acp id, and never closes it", async () => {
+  test("setAgent on a live session drops the acp session so the new agent's toolset applies", async () => {
     await withFakeAgy(["director", "reviewer"], async () => {
       const sessionID = "ses-agent-resume"
       const sessionKey = `antigravity-acp:session:${sessionID}`
@@ -4001,20 +4017,22 @@ describe("SessionBridgeManager account & agent selection", () => {
 
         await bridge.setAgent("reviewer", sessionID)
 
-        // Old proc is gone without a session/close RPC.
+        // The old ACP session is closed and its proc disposed. Resuming it
+        // would restore the PREVIOUS agent's toolset — agy keeps the agent on
+        // the session, so `session/resume` ignores the new `--agent` flag.
         expect(procs[0].disposed).toBe(true)
-        expect(closeCalls).toEqual([])
+        expect(closeCalls).toEqual([acpId])
         expect(s.proc).toBeUndefined()
-        // Session identity survives both in memory and storage.
-        expect(s.acpSessionId).toBe(acpId)
-        expect((ctx as any).__store.get(sessionKey).acpSessionId).toBe(acpId)
+        expect(s.acpSessionId).toBeUndefined()
+        expect((ctx as any).__store.get(sessionKey)?.acpSessionId).toBeUndefined()
 
         await readAllParts((await turn(bridge, sessionID, "next turn")).stream)
         expect(optionsSeen).toHaveLength(2)
         expect(optionsSeen[1].agent).toBe("reviewer")
         expect(procs[1]).toBe(s.proc)
-        expect(resumeCalls).toEqual([acpId])
-        expect(newSessionCalls.count).toBe(1)
+        // A fresh session/new — never a resume of the old agent's session.
+        expect(resumeCalls).toEqual([])
+        expect(newSessionCalls.count).toBe(2)
       } finally {
         await bridge.disposeAll()
       }
@@ -4048,16 +4066,18 @@ describe("SessionBridgeManager account & agent selection", () => {
     })
   })
 
-  test("setAgent('none') on a live session respawns without --agent and resumes the same acp id", async () => {
+  test("setAgent('none') on a live session starts a fresh session without --agent", async () => {
     await withFakeAgy(["director", "reviewer"], async () => {
       const sessionID = "ses-agent-none-live"
       const optionsSeen: any[] = []
       const procs: any[] = []
       const resumeCalls: string[] = []
+      const newSessionCalls = { count: 0 }
+      const closeCalls: string[] = []
       const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
         createProc: (options) => {
           optionsSeen.push(options)
-          const proc = makeAgentFakeProc({ resumeCalls })
+          const proc = makeAgentFakeProc({ resumeCalls, newSessionCalls, closeCalls })
           procs.push(proc)
           return proc
         },
@@ -4071,12 +4091,16 @@ describe("SessionBridgeManager account & agent selection", () => {
 
         await bridge.setAgent("none", sessionID)
         expect(procs[0].disposed).toBe(true)
-        expect(s.acpSessionId).toBe(acpId)
+        expect(closeCalls).toEqual([acpId])
+        // Dropped: the next turn must create a new session so agy applies the
+        // no-`--agent` (full) toolset instead of resuming the old one.
+        expect(s.acpSessionId).toBeUndefined()
 
         await readAllParts((await turn(bridge, sessionID, "next turn")).stream)
         expect(optionsSeen[1].agent).toBeUndefined()
         expect(procs[1]).toBe(s.proc)
-        expect(resumeCalls).toEqual([acpId])
+        expect(resumeCalls).toEqual([])
+        expect(newSessionCalls.count).toBe(2)
       } finally {
         await bridge.disposeAll()
       }
@@ -4184,7 +4208,7 @@ describe("SessionBridgeManager account & agent selection", () => {
         },
       })
       try {
-        ;(bridge as any).activeAgent = "reviewer"
+        ;(bridge as any).defaultAgent = "reviewer"
         const st = await bridge.setAccount("0", "ses-account-1")
         expect(st.account).toBe(getMainUsername())
         expect(st.availableAgents).toEqual(["director", "reviewer"])
@@ -4205,7 +4229,7 @@ describe("SessionBridgeManager account & agent selection", () => {
         discoverModels: async () => [...FALLBACK_MODELS],
       })
       try {
-        ;(bridge as any).activeAgent = "reviewer"
+        ;(bridge as any).defaultAgent = "reviewer"
         const st = await bridge.setAccount("0", "ses-account-2")
         expect(st.availableAgents).toEqual(["director"])
         expect(st.agent).toBe("director")
@@ -4222,7 +4246,7 @@ describe("SessionBridgeManager account & agent selection", () => {
         discoverModels: async () => [...FALLBACK_MODELS],
       })
       try {
-        ;(bridge as any).activeAgent = "reviewer"
+        ;(bridge as any).defaultAgent = "reviewer"
         const st = await bridge.setAccount("0", "ses-account-persist")
         expect(st.agent).toBe("director")
         expect((ctx as any).__store.get("antigravity-acp:agent:v1")).toBe("director")
@@ -4282,108 +4306,463 @@ describe("SessionBridgeManager account & agent selection", () => {
       await bridge.disposeAll()
     }
   })
-})
 
-describe("slash command synthetic notices", () => {
-  const originalAgyBin = process.env.AGY_BIN
-
-  beforeEach(() => {
-    // Keep command execution offline: any agy probe should fail fast instead of
-    // hitting a real binary/account.
-    process.env.AGY_BIN = "/nonexistent/agy-for-command-tests"
-  })
-
-  afterEach(() => {
-    if (originalAgyBin === undefined) delete process.env.AGY_BIN
-    else process.env.AGY_BIN = originalAgyBin
-  })
-
-  async function runCommand(name: string, text: string) {
-    const syntheticCalls: any[] = []
-    const commands = new Map<string, any>()
-    const ctx = {
-      location: { directory: "/tmp/acp-cmd-test-dir" },
-      storage: {
-        get: () => Effect.succeed(undefined),
-        set: () => Effect.void,
-        remove: () => Effect.void,
-      },
-      provider: {
-        transform: (cb: (editor: any) => void) =>
-          Effect.sync(() => {
-            cb({ get: () => undefined, add: () => {}, remove: () => {} })
-            return { dispose: Effect.void }
-          }),
-        reload: () => Effect.void,
-      },
-      aisdk: {
-        hook: () => Effect.succeed({ dispose: Effect.void }),
-      },
-      session: {
-        get: () => Effect.succeed({ location: { directory: "/tmp/acp-cmd-test-dir" } }),
-        update: () => Effect.void,
-        hook: () => Effect.succeed({ dispose: Effect.void }),
-        synthetic: (input: any) =>
-          Effect.sync(() => {
-            syntheticCalls.push(input)
-            return {}
-          }),
-      },
-      permission: { assert: () => Effect.void },
-      rpc: { register: () => Effect.succeed({ dispose: Effect.void }) },
-      event: { subscribe: () => Stream.empty },
-      command: {
-        transform: (cb: (editor: any) => void) =>
-          Effect.sync(() => {
-            cb({ add: (definition: any) => commands.set(definition.name, definition) })
-            return { dispose: Effect.void }
-          }),
-      },
-    } as any
-
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          yield* acpPlugin.effect(ctx)
-          const command = commands.get(name)
-          if (!command) throw new Error(`command ${name} was not registered`)
-          yield* command.execute({
-            sessionID: "ses-command-test",
-            prompt: { text },
-            delivery: {} as any,
-          })
-        }),
-      ),
-    )
-    return syntheticCalls
+  function ctxWithSessionInfos(infos: Record<string, any>) {
+    const ctx = makeMockCtx()
+    ;(ctx as any).session.get = (input: any) =>
+      Effect.succeed(
+        infos[input?.sessionID] ?? { location: { directory: "/tmp/acp-test-dir" } },
+      )
+    return ctx
   }
 
-  test("/agy-account status notice is synthetic-only", async () => {
-    const calls = await runCommand("agy-account", "")
-    expect(calls).toHaveLength(1)
-    expect(calls[0].sessionID).toBe("ses-command-test")
-    expect(calls[0].text).toContain("Current Antigravity ACP account")
-    expect(calls[0].resume).toBe(false)
+  test("native child sessions use no --agent for built-in OpenCode agents", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const ctx = ctxWithSessionInfos({
+        "ses-child-general": {
+          location: { directory: "/tmp/acp-test-dir" },
+          parentID: "ses-root",
+          agent: "general",
+        },
+        "ses-child-explore": {
+          location: { directory: "/tmp/acp-test-dir" },
+          parentID: "ses-root",
+          agent: "explore",
+        },
+      })
+      const optionsSeen: any[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          return makeAgentFakeProc()
+        },
+      })
+      try {
+        // Before any turn, hydration already knows this is a child session, so
+        // the reported agent is "none" — not the root director default.
+        expect((await bridge.getStateHydrated("ses-child-general")).agent).toBeNull()
+        await readAllParts((await turn(bridge, "ses-child-general", "hi", "general")).stream)
+        await readAllParts((await turn(bridge, "ses-child-explore", "hi", "explore")).stream)
+        expect(optionsSeen).toHaveLength(2)
+        // A child session must NEVER inherit the manager's director default:
+        // "general"/"explore" mean agy runs without `--agent`.
+        expect(optionsSeen[0].agent).toBeUndefined()
+        expect(optionsSeen[1].agent).toBeUndefined()
+        expect(bridge.getState("ses-child-general").agent).toBeNull()
+        expect(await bridge.getStateHydrated("ses-child-explore")).toMatchObject({
+          agent: null,
+        })
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
   })
 
-  test("/agy-account switch notice is synthetic-only", async () => {
-    const calls = await runCommand("agy-account", getMainUsername())
-    expect(calls).toHaveLength(1)
-    expect(calls[0].text).toContain("Switched Antigravity ACP account")
-    expect(calls[0].resume).toBe(false)
+  test("native child sessions map `agy-<name>` to the agy agent before the first spawn", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const ctx = ctxWithSessionInfos({
+        "ses-child-director": {
+          location: { directory: "/tmp/acp-test-dir" },
+          parentID: "ses-root",
+          agent: "general",
+        },
+      })
+      const optionsSeen: any[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          return makeAgentFakeProc()
+        },
+      })
+      try {
+        await readAllParts(
+          (await turn(bridge, "ses-child-director", "hi", "agy-director")).stream,
+        )
+        expect(optionsSeen).toHaveLength(1)
+        expect(optionsSeen[0].agent).toBe("director")
+        expect(bridge.getState("ses-child-director").agent).toBe("director")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
   })
 
-  test("/agy-agent status notice is synthetic-only", async () => {
-    const calls = await runCommand("agy-agent", "")
-    expect(calls).toHaveLength(1)
-    expect(calls[0].text).toContain("Current Antigravity ACP agent")
-    expect(calls[0].resume).toBe(false)
+  test("root sessions keep the manager default when the OpenCode agent is built-in", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const ctx = ctxWithSessionInfos({
+        "ses-root-general": {
+          location: { directory: "/tmp/acp-test-dir" },
+          agent: "build",
+        },
+      })
+      const optionsSeen: any[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          return makeAgentFakeProc()
+        },
+      })
+      try {
+        await readAllParts((await turn(bridge, "ses-root-general", "hi", "build")).stream)
+        expect(optionsSeen).toHaveLength(1)
+        expect(optionsSeen[0].agent).toBe("director")
+        expect(bridge.getState("ses-root-general").agent).toBe("director")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
   })
 
-  test("/agy-agent switch notice is synthetic-only", async () => {
-    const calls = await runCommand("agy-agent", "none")
-    expect(calls).toHaveLength(1)
-    expect(calls[0].text).toContain("Switched Antigravity ACP agent")
-    expect(calls[0].resume).toBe(false)
+  test("explicit setAgent beats the mapped OpenCode agy agent", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const ctx = ctxWithSessionInfos({
+        "ses-child-explicit": {
+          location: { directory: "/tmp/acp-test-dir" },
+          parentID: "ses-root",
+          agent: "general",
+        },
+      })
+      const optionsSeen: any[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          return makeAgentFakeProc()
+        },
+      })
+      try {
+        await bridge.setAgent("reviewer", "ses-child-explicit")
+        await readAllParts(
+          (await turn(bridge, "ses-child-explicit", "hi", "agy-director")).stream,
+        )
+        expect(optionsSeen).toHaveLength(1)
+        expect(optionsSeen[0].agent).toBe("reviewer")
+        expect(bridge.getState("ses-child-explicit").agent).toBe("reviewer")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("switching to another agy-<name> resets the live session; unrelated OpenCode agents do not", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const sessionID = "ses-child-switch"
+      const ctx = ctxWithSessionInfos({
+        [sessionID]: {
+          location: { directory: "/tmp/acp-test-dir" },
+          parentID: "ses-root",
+          agent: "general",
+        },
+      })
+      const optionsSeen: any[] = []
+      const procs: any[] = []
+      const closeCalls: string[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          const proc = makeAgentFakeProc({ closeCalls })
+          procs.push(proc)
+          return proc
+        },
+      })
+      try {
+        await readAllParts((await turn(bridge, sessionID, "first", "general")).stream)
+        expect(optionsSeen).toHaveLength(1)
+        expect(optionsSeen[0].agent).toBeUndefined()
+
+        // general -> explore: both resolve to "none". The live session and its
+        // proc must survive untouched.
+        await readAllParts((await turn(bridge, sessionID, "second", "explore")).stream)
+        expect(optionsSeen).toHaveLength(1)
+        expect(procs[0].disposed).toBe(false)
+        expect(closeCalls).toEqual([])
+
+        // explore -> agy-director: the effective agy agent changes, so the
+        // session restarts exactly like the setAgent RPC does.
+        await readAllParts((await turn(bridge, sessionID, "third", "agy-director")).stream)
+        expect(procs[0].disposed).toBe(true)
+        expect(closeCalls).toEqual(["acp-live"])
+        expect(optionsSeen).toHaveLength(2)
+        expect(optionsSeen[1].agent).toBe("director")
+
+        // Same effective agent again: no further reset.
+        await readAllParts((await turn(bridge, sessionID, "fourth", "agy-director")).stream)
+        expect(optionsSeen).toHaveLength(2)
+        expect(procs[1].disposed).toBe(false)
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("ctx.agent.transform registers agy-<name> subagents and leaves other agents alone", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      resetSharedCatalogForTests()
+      const store = new Map<string, unknown>([
+        [
+          "antigravity-acp:model-catalog:v1",
+          { version: 1, updatedAt: Date.now(), models: [...FALLBACK_MODELS] },
+        ],
+      ])
+      let agentTransform: ((editor: any) => void) | undefined
+      const registration = Effect.succeed({ dispose: Effect.void })
+      const ctx: any = {
+        location: { directory: "/tmp/acp-test-dir" },
+        storage: {
+          get: (k: string) => Effect.succeed(store.get(k)),
+          set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
+          remove: (k: string) => Effect.sync(() => void store.delete(k)),
+        },
+        session: {
+          get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+          hook: () => registration,
+        },
+        provider: { transform: () => registration, reload: () => Effect.void },
+        aisdk: { hook: () => registration },
+        agent: {
+          transform: (cb: (editor: any) => void) => {
+            agentTransform = cb
+            return registration
+          },
+          reload: () => Effect.void,
+        },
+        rpc: {
+          register: () =>
+            Effect.succeed({ events: { emit: () => Effect.void } }),
+        },
+        event: { subscribe: () => Stream.empty },
+      }
+
+      try {
+        await Effect.runPromise(Effect.scoped(acpPlugin.effect(ctx)))
+        expect(typeof agentTransform).toBe("function")
+
+        // Mirror the real Agent editor: `update` creates a default agent when
+        // the id does not exist yet, then applies the mutation.
+        const agents = new Map<string, any>()
+        const editor = {
+          list: () => [...agents.values()],
+          get: (id: string) => agents.get(id),
+          default: () => {},
+          update: (id: string, mutate: (agent: any) => void) => {
+            let agent = agents.get(id)
+            if (!agent) {
+              agent = {
+                id,
+                name: id,
+                description: "",
+                mode: "primary",
+                hidden: false,
+                permissions: [],
+                request: { settings: {}, headers: {}, body: {} },
+              }
+              agents.set(id, agent)
+            }
+            mutate(agent)
+            agent.id = id
+          },
+          remove: (id: string) => agents.delete(id),
+        }
+        agentTransform!(editor)
+
+        expect(agents.get("agy-director")).toMatchObject({
+          name: "agy-director",
+          mode: "subagent",
+          hidden: false,
+        })
+        expect(agents.get("agy-reviewer")).toMatchObject({
+          name: "agy-reviewer",
+          mode: "subagent",
+        })
+        const director = agents.get("agy-director")
+        expect(typeof director.description).toBe("string")
+        expect(director.description).toContain("agy --agent director")
+        // Non-agy agents are never created or modified by this transform.
+        expect(agents.has("build")).toBe(false)
+        expect(agents.has("general")).toBe(false)
+      } finally {
+        resetSharedCatalogForTests()
+      }
+    })
+  })
+})
+
+describe("relayed oc catalog shadowing", () => {
+  test("command execution is left to agy's own run_command", () => {
+    // Bridging OpenCode's shell as well would give an agent two competing
+    // execution paths; agents without a shell must be fixed by switching agent.
+    expect(isShadowedToolName("shell")).toBe(true)
+    expect(isShadowedToolName("bash")).toBe(true)
+  })
+
+  test("file/browse tools agy provides natively stay shadowed", () => {
+    expect(isShadowedToolName("read")).toBe(true)
+    expect(isShadowedToolName("write")).toBe(true)
+    expect(isShadowedToolName("edit")).toBe(true)
+    expect(isShadowedToolName("grep")).toBe(true)
+    expect(isShadowedToolName("glob")).toBe(true)
+  })
+
+  test("agy-native search MCPs and the bridged question tool stay shadowed", () => {
+    expect(isShadowedToolName("question")).toBe(true)
+    expect(isShadowedToolName("searxng_web_search")).toBe(true)
+    expect(isShadowedToolName("crawl4ai_md")).toBe(true)
+    // Native OpenCode subagents are how agy spawns `agy-<name>` children, so
+    // the `subagent` tool must be relayed, not shadowed.
+    expect(isShadowedToolName("subagent")).toBe(false)
+    expect(isShadowedToolName("execute")).toBe(false)
+  })
+})
+
+describe("relayed oc call detection (call_mcp_tool deadlock guard)", () => {
+  test("direct mcp_oc_ names are relayed", () => {
+    expect(isRelayedOcCall("mcp_oc_execute", undefined, undefined)).toBe(true)
+    expect(isRelayedOcCall("mcp_oc_spawn", {}, undefined)).toBe(true)
+  })
+
+  test("agy's lazy wrapper targeting oc is relayed", () => {
+    expect(
+      isRelayedOcCall("call_mcp_tool", { ServerName: "oc", ToolName: "execute" }, undefined),
+    ).toBe(true)
+    expect(
+      isRelayedOcCall("call_mcp_tool", { serverName: "oc", toolName: "subagent" }, undefined),
+    ).toBe(true)
+    expect(isRelayedOcCall("call_mcp_tool", { server: "oc" }, undefined)).toBe(true)
+  })
+
+  test("wrapper updates without structured input fall back to the title", () => {
+    expect(
+      isRelayedOcCall("call_mcp_tool", undefined, "call_mcp_tool [ServerName=oc, ToolName=execute]"),
+    ).toBe(true)
+    expect(
+      isRelayedOcCall("call_mcp_tool", undefined, "call_mcp_tool [ServerName=searxng, ToolName=search]"),
+    ).toBe(false)
+  })
+
+  test("an unresolved wrapper target stays relayed so it never blocks the flush", () => {
+    expect(isRelayedOcCall("call_mcp_tool", '{"ServerName":"oc"}', undefined)).toBe(true)
+  })
+
+  test("agy's own native tools are not relayed", () => {
+    expect(isRelayedOcCall("read_file", { path: "/tmp/x" }, "read_file")).toBe(false)
+    expect(isRelayedOcCall("acp_read_file", undefined, undefined)).toBe(false)
+  })
+})
+
+describe("slash command shell output", () => {
+  test("single-line output uses echo with POSIX quoting", () => {
+    expect(buildShellEchoCommand("Current agent: director")).toBe("echo 'Current agent: director'")
+    expect(buildShellEchoCommand("it's")).toBe("echo 'it'\\''s'")
+  })
+
+  test("multi-line output uses printf with one quoted argument per line", () => {
+    expect(buildShellEchoCommand("a\nb")).toBe("printf '%s\\n' 'a' 'b'")
+  })
+
+  test("shellQuote escapes embedded single quotes", () => {
+    expect(shellQuote("it's")).toBe("'it'\\''s'")
+  })
+})
+
+describe("SessionBridgeManager.getStateHydrated", () => {
+  test("restores the persisted record before reporting state", async () => {
+    const ctx = makeMockCtx({
+      "antigravity-acp:session:ses-hydrate": { acpSessionId: "acp-persisted", agent: null },
+    })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir")
+
+    // Without hydration the session is unknown and the persisted id is absent.
+    expect(bridge.getState("ses-hydrate").acpSessionId).toBeNull()
+
+    const hydrated = await bridge.getStateHydrated("ses-hydrate")
+    expect(hydrated.acpSessionId).toBe("acp-persisted")
+    expect(hydrated.agent).toBeNull()
+
+    await bridge.disposeAll()
+  })
+
+  test("is a no-op for an empty session id", async () => {
+    const ctx = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir")
+    const state = await bridge.getStateHydrated("")
+    expect(state.sessionID).toBe("")
+    await bridge.disposeAll()
+  })
+})
+
+describe("tui formatAcpStatusLine & paletteOf", () => {
+  const baseState = (overrides: Record<string, unknown> = {}): any => ({
+    sessionID: "ses-tui",
+    mode: "auto",
+    codeModeEnabled: true,
+    account: "ithea",
+    availableAccounts: ["ithea"],
+    agent: "director",
+    availableAgents: ["director"],
+    starting: false,
+    acpSessionId: "acp-1",
+    connected: true,
+    busy: false,
+    modelCount: 9,
+    relayedToolCount: 0,
+    lastError: null,
+    cooldownUntil: null,
+    ...overrides,
+  })
+
+  test("null state renders the placeholder", () => {
+    expect(formatAcpStatusLine(null)).toBe("ACP · agent: …")
+  })
+
+  test("connected state lists agent and mode label", () => {
+    expect(formatAcpStatusLine(baseState())).toBe("ACP · agent: director · Auto · Connected")
+  })
+
+  test("maps the default mode to its display label", () => {
+    expect(formatAcpStatusLine(baseState({ mode: "default" }))).toContain("Ask")
+    expect(formatAcpStatusLine(baseState({ mode: "plan" }))).toContain("Plan")
+    expect(formatAcpStatusLine(baseState({ mode: "accept-edits" }))).toContain("Accept edits")
+  })
+
+  test("falls back to 'none' for a missing agent", () => {
+    expect(formatAcpStatusLine(baseState({ agent: null }))).toContain("ACP · agent: none ·")
+  })
+
+  test("prioritizes busy/starting/cooldown/error/standby", () => {
+    const now = 1_000_000
+    expect(formatAcpStatusLine(baseState({ busy: true }), now)).toContain("· Running")
+    expect(formatAcpStatusLine(baseState({ starting: true }), now)).toContain("· Starting...")
+    expect(
+      formatAcpStatusLine(baseState({ connected: false, cooldownUntil: now + 500 }), now),
+    ).toContain("· Cooldown")
+    expect(formatAcpStatusLine(baseState({ connected: false, lastError: "boom" }), now)).toContain(
+      "· Error",
+    )
+    expect(formatAcpStatusLine(baseState({ connected: false }), now)).toContain("· Standby")
+  })
+
+  test("paletteOf resolves dark/light variant colors", () => {
+    const theme = {
+      text: { dark: "#101010", light: "#f0f0f0" },
+      textMuted: { dark: "#404040", light: "#b0b0b0" },
+    }
+    expect(paletteOf(theme, "dark").text).toBe("#101010")
+    expect(paletteOf(theme, "light").text).toBe("#f0f0f0")
+    expect(paletteOf(theme, "dark").textMuted).toBe("#404040")
+  })
+
+  test("paletteOf resolves the host API shape (colors under .current)", () => {
+    const theme = {
+      current: {
+        text: { base: "#abcdef", muted: "#123456" },
+      },
+    }
+    expect(paletteOf(theme, "dark").text).toBe("#abcdef")
+    expect(paletteOf(theme, "dark").textMuted).toBe("#123456")
+  })
+
+  test("paletteOf accepts RGBA-like color objects", () => {
+    const theme = { current: { text: { r: 1, g: 2, b: 3 } } }
+    const pal = paletteOf(theme, "dark")
+    expect(pal.text).toEqual({ r: 1, g: 2, b: 3 })
   })
 })

@@ -966,21 +966,22 @@ export default Plugin.define({
           untrack(() => scheduleStartingPoll(sessionID, directory))
         }
 
-        let label = `ACP · ${MODE_LABELS[activeMode]}`
+        const agentPart = state ? `ACP · ${state.agent ?? "none"}` : "ACP"
+        let label = `${agentPart} · ${MODE_LABELS[activeMode]}`
         let tone: ComposerPillTone | undefined
         if (state?.busy) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Running`
+          label = `${agentPart} · ${MODE_LABELS[activeMode]} · Running`
           tone = "success"
         } else if (state?.starting) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Starting...`
+          label = `${agentPart} · ${MODE_LABELS[activeMode]} · Starting...`
         } else if (cooldownActive) {
-          label = "ACP · Cooldown"
+          label = `${agentPart} · Cooldown`
           tone = "warning"
         } else if (state?.lastError) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Error`
+          label = `${agentPart} · ${MODE_LABELS[activeMode]} · Error`
           tone = "danger"
         } else if (state?.connected) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Connected`
+          label = `${agentPart} · ${MODE_LABELS[activeMode]} · Connected`
           tone = "success"
         }
 

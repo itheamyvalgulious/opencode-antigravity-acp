@@ -71,6 +71,19 @@ class StaleAcpStartError extends Error {
   }
 }
 
+/**
+ * OpenCode tools hidden from the `oc` relay because agy provides its own.
+ *
+ * OpenCode's native async `subagent` tool is intentionally NOT shadowed: it is
+ * how agy spawns `agy-<name>` children, and the child's OpenCode agent maps
+ * back to `agy --agent <name>` (see `resolveSessionAgent`).
+ *
+ * Command execution belongs here too: agy's coding agent owns `run_command`,
+ * and bridging OpenCode's shell as well would give an agent two competing
+ * execution paths (and silently swap which permission model applies). When an
+ * agy agent has no shell, the fix is to switch agents — not to reroute
+ * execution through OpenCode.
+ */
 const NATIVE_SHADOWED_TOOLS = new Set([
   "read",
   "write",
@@ -95,12 +108,61 @@ const NATIVE_SHADOWED_TOOLS = new Set([
 
 const SHADOWED_MCP_PREFIXES = ["searxng", "crawl4ai"] as const
 
-function isShadowedToolName(toolName: string): boolean {
+export function isShadowedToolName(toolName: string): boolean {
   if (NATIVE_SHADOWED_TOOLS.has(toolName)) return true
   const lower = toolName.toLowerCase()
   return SHADOWED_MCP_PREFIXES.some(
     (prefix) => lower === prefix || lower.startsWith(`${prefix}_`) || lower.startsWith(`${prefix}.`),
   )
+}
+
+/** Reads the MCP server a lazy `call_mcp_tool` wrapper targets. */
+function relayTargetServer(input: unknown): string | undefined {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return undefined
+  const rec = input as Record<string, unknown>
+  for (const key of [
+    "ServerName",
+    "serverName",
+    "server_name",
+    "Server",
+    "server",
+    "mcpServer",
+    "mcp_server",
+  ]) {
+    const value = rec[key]
+    if (typeof value === "string" && value.length > 0) return value
+  }
+  return undefined
+}
+
+/**
+ * True for the calls agy makes back into OpenCode's own tool relay (`oc`).
+ *
+ * agy normally calls the relayed tools by their direct `mcp_oc_<name>` name,
+ * but its lazy-loading wrapper calls `call_mcp_tool` with
+ * `{ ServerName: "oc", ToolName: "<name>" }` instead. Both are the SAME
+ * relayed call: the OpenCode tool part is produced from the relay's
+ * `tools/call`. Treating the wrapper as a native agy tool records it in
+ * `turn.activeNativeTools`, which blocks `tryFlushToolCalls` — and the relay
+ * then waits for a flush that can never happen: the turn deadlocks until the
+ * call times out.
+ */
+export function isRelayedOcCall(name: string, rawInput: unknown, title: unknown): boolean {
+  if (name.startsWith("mcp_oc_")) return true
+  // Accept the MCP-safe `mcp_call_mcp_tool` form as well.
+  const base = name.startsWith("mcp_") ? name.slice(4) : name
+  if (base !== "call_mcp_tool") return false
+  const server = relayTargetServer(rawInput)
+  if (server !== undefined) return server === "oc"
+  if (typeof title === "string") {
+    if (/ServerName\s*=\s*oc\b/i.test(title)) return true
+    // The title names another MCP server: that is agy's own MCP call.
+    if (/ServerName\s*=\s*[A-Za-z0-9_.-]+/i.test(title)) return false
+  }
+  // Unknown target: never let the wrapper become a native tool. A native
+  // entry blocks the OpenCode relay flush and deadlocks the turn, while
+  // hiding an agy-internal MCP call only costs a transcript row.
+  return true
 }
 
 /** Case-insensitive agent lookup that canonicalizes to agy's exact casing. */
@@ -182,6 +244,8 @@ interface ActiveTurn {
 interface BridgeSession {
   readonly sessionID: string
   cwd: string
+  /** True once `cwd` was read back from the real OpenCode session. */
+  cwdResolved?: boolean
   mode: AcpMode
   codeModeEnabled: boolean
   acpSessionId?: string
@@ -243,6 +307,33 @@ interface BridgeSession {
   /** True once the user (not storage hydration) chose the Code Mode flag. */
   codeModeExplicit?: boolean
   /**
+   * Per-session `agy --agent` override. `undefined` = no explicit choice for
+   * this session (falls back to the OpenCode agent mapping / `defaultAgent`);
+   * `null` = explicitly "none" (spawn without `--agent`); a string = that
+   * agent name.
+   */
+  agent?: string | null
+  /**
+   * OpenCode agent id last seen for this session (`x-opencode-agent` /
+   * `contextSnapshot.agent` / `session.get().agent`). Native subagent child
+   * sessions run under OpenCode agents like `general`; `agy-<name>` picks a
+   * specific agy agent.
+   */
+  openCodeAgent?: string
+  /**
+   * Real OpenCode `parentID` (`null` = root session), cached after the first
+   * `session.get` so agent fallback never has to refetch it every turn.
+   */
+  parentID?: string | null
+  /** True once `parentID` was read back from the real OpenCode session. */
+  parentResolved?: boolean
+  /**
+   * agy agent the installed `agy acp` proc was spawned with (`null` = no
+   * `--agent`). `undefined` = no tracked install. Compared against the
+   * effective agent to restart a live session after an OpenCode /agent switch.
+   */
+  installedAgent?: string | null
+  /**
    * Set by deleteSession: suppresses storage writes (Code Mode preservation,
    * tool catalog persistence) that would otherwise resurrect the deleted
    * session record.
@@ -253,6 +344,10 @@ interface BridgeSession {
 interface WarmSpare {
   proc: AcpProcess
   cwd: string
+  /** Agent the spare was spawned with (`undefined` = no `--agent`). */
+  agent?: string
+  /** Account identity the spare was spawned as. */
+  account: string
   holder: { owner?: BridgeSession }
 }
 
@@ -486,11 +581,14 @@ export class SessionBridgeManager {
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
+  private onAgentsChanged?: () => void
   private discoverModelsFn: (
     cwd: string,
     account?: string,
   ) => Promise<readonly AcpDiscoveredModel[]>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
+  /** Injectable `agy agent` discovery (account + optional workspace cwd). */
+  private listAgentsFn: (account?: string, cwd?: string) => Promise<string[]>
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
   private cooldownLoadPromise?: Promise<void> | null
   private disposed = false
@@ -499,7 +597,11 @@ export class SessionBridgeManager {
   private warmSpare?: WarmSpare
   private warmSpareLock?: Promise<void>
   private activeAccount = getMainUsername()
-  private activeAgent: string | undefined = this.initialAgent()
+  /**
+   * Fallback agent for sessions that have not made a per-session choice.
+   * Per-session state lives on `BridgeSession.agent`.
+   */
+  private defaultAgent: string | undefined = this.initialAgent()
   private availableAgents: readonly string[] = ["director"]
   private readonly relayStorageKey: string
   private relayConfigPromise?: Promise<void>
@@ -518,19 +620,25 @@ export class SessionBridgeManager {
     onStateChanged?: (sessionID: string) => void,
     options?: {
       readonly onCatalogChanged?: () => void
+      /** Fires when the discovered `agy agent` list changes (re-register subagents). */
+      readonly onAgentsChanged?: () => void
       readonly discoverModels?: (
         cwd: string,
         account?: string,
       ) => Promise<readonly AcpDiscoveredModel[]>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
+      /** Injectable agent discovery for tests; defaults to real `listAgents`. */
+      readonly listAgents?: (account?: string, cwd?: string) => Promise<string[]>
     },
   ) {
     this.onStateChanged = onStateChanged
     this.onCatalogChanged = options?.onCatalogChanged
+    this.onAgentsChanged = options?.onAgentsChanged
     this.discoverModelsFn =
       options?.discoverModels ?? ((cwd, account) => discoverAcpModels(cwd, { account }))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
+    this.listAgentsFn = options?.listAgents ?? listAgents
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -868,6 +976,11 @@ export class SessionBridgeManager {
     },
   ): void {
     const s = this.getOrCreateSession(sessionID)
+    // Remember the OpenCode agent for this turn: native child sessions use
+    // built-in agents (`general`, `explore`) unless the user picked `agy-<name>`.
+    if (typeof input.agent === "string" && input.agent.length > 0) {
+      s.openCodeAgent = input.agent
+    }
     // Fingerprint keys AND descriptions AND schemas: a same-keyed tool whose
     // description or input schema changed must rebuild the descriptors.
     const toolSignature = Object.entries(input.tools)
@@ -982,15 +1095,32 @@ export class SessionBridgeManager {
   private ensureWarmSpare(): Promise<void> {
     if (this.disposed) return Promise.resolve()
     const existing = this.warmSpare
-    if (existing && !existing.proc.isClosed) return Promise.resolve()
-    if (existing) this.warmSpare = undefined
+    if (existing && !existing.proc.isClosed) {
+      // A spare is only useful for the current default agent + account.
+      if (existing.agent === this.defaultAgent && existing.account === this.activeAccount) {
+        return Promise.resolve()
+      }
+      // Still being claimed? Leave it to the claim path.
+      if (!existing.holder.owner) {
+        this.warmSpare = undefined
+        this.intentionallyDisposed.add(existing.proc)
+        this.activeProcs.delete(existing.proc)
+        void existing.proc.dispose().catch(() => {})
+      } else {
+        return Promise.resolve()
+      }
+    } else if (existing) {
+      this.warmSpare = undefined
+    }
     if (this.warmSpareLock) return this.warmSpareLock
+    const agent = this.defaultAgent
+    const account = this.activeAccount
     const p = (async () => {
       const holder: { owner?: BridgeSession } = {}
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
-        agent: this.activeAgent,
-        account: this.activeAccount,
+        agent,
+        account,
         dangerouslySkipPermissions: true,
         onUpdate: (_sid, update) => {
           if (holder.owner) this.handleAcpUpdate(holder.owner, update)
@@ -1027,7 +1157,7 @@ export class SessionBridgeManager {
         }
         if (this.disposed) throw new PluginDisposedError()
         if (proc.isClosed) throw new Error("warmed agy acp closed before use")
-        this.warmSpare = { proc, cwd: this.defaultCwd, holder }
+        this.warmSpare = { proc, cwd: this.defaultCwd, agent, account, holder }
       } catch {
         this.activeProcs.delete(proc)
         try {
@@ -1099,6 +1229,162 @@ export class SessionBridgeManager {
     return raw.toLowerCase() === "none" ? undefined : raw
   }
 
+  /**
+   * The agent a session actually spawns with, in precedence order:
+   * 1. explicit per-session choice (`s.agent`, `null` = "none");
+   * 2. mapped from the OpenCode agent (`agy-<name>` / `agy:<name>` /
+   *    an exact agy agent name such as `director`);
+   * 3. fallback: native subagent child sessions (`parentID != null`) default
+   *    to "none", root sessions to the manager-wide default.
+   */
+  private resolveSessionAgent(
+    s: BridgeSession | undefined,
+    openCodeAgent?: string,
+  ): string | undefined {
+    if (s && s.agent !== undefined) return s.agent ?? undefined
+    const mapped = this.mapOpenCodeAgentToAgy(openCodeAgent ?? s?.openCodeAgent)
+    if (mapped !== undefined) return mapped
+    // Never inherit the manager's `director` default for a native child
+    // session: `general` / `explore` / unknown agents mean "agy has no
+    // --agent flag", not "run director".
+    if (s && s.parentID != null) return undefined
+    return this.defaultAgent
+  }
+
+  /** Maps an OpenCode agent id to a canonical discovered agy agent name. */
+  private mapOpenCodeAgentToAgy(openCodeAgent: string | undefined): string | undefined {
+    const raw = openCodeAgent?.trim()
+    if (!raw) return undefined
+    const lower = raw.toLowerCase()
+    for (const prefix of ["agy-", "agy:"] as const) {
+      if (lower.startsWith(prefix)) {
+        return canonicalAgentName(raw.slice(prefix.length), this.availableAgents)
+      }
+    }
+    return canonicalAgentName(raw, this.availableAgents)
+  }
+
+  getAvailableAgents(): readonly string[] {
+    return this.availableAgents
+  }
+
+  /**
+   * Reconciles the effective agy agent for a turn before any proc is claimed
+   * or spawned. A live session whose spawn agent no longer matches (user
+   * switched the OpenCode agent via /agent) is torn down exactly like
+   * `setAgent`, so the replacement proc starts with the new `--agent`.
+   */
+  private async reconcileSessionAgent(
+    s: BridgeSession,
+    openCodeAgent?: string,
+  ): Promise<void> {
+    if (this.disposed) return
+    try {
+      await this.ensureSessionIdentity(s)
+    } catch {}
+    if (typeof openCodeAgent === "string" && openCodeAgent.length > 0) {
+      s.openCodeAgent = openCodeAgent
+    }
+    const proc = s.proc
+    if (!proc || proc.isClosed) return
+    // A proc without a tracked spawn agent predates this bookkeeping; its
+    // first reset/reinstall records it.
+    if (s.installedAgent === undefined) return
+    const effective = this.resolveSessionAgent(s)
+    if ((s.installedAgent ?? null) === (effective ?? null)) return
+    await this.resetSession(s.sessionID)
+  }
+
+  /** Replaces the discovered list and re-registers `agy-<name>` subagents. */
+  private setAvailableAgents(next: readonly string[]): void {
+    const prev = this.availableAgents
+    this.availableAgents = next
+    if (prev.length !== next.length || prev.some((name, i) => name !== next[i])) {
+      try {
+        this.onAgentsChanged?.()
+      } catch {}
+    }
+  }
+
+  /**
+   * Caches session identity from a `session.get` result: workspace cwd,
+   * `parentID` (root vs native subagent child) and the OpenCode agent.
+   */
+  private noteSessionInfo(s: BridgeSession, info: any): void {
+    const dir = info?.location?.directory ?? info?.directory
+    if (typeof dir === "string" && dir.length > 0) {
+      s.cwd = dir
+      s.cwdResolved = true
+    }
+    if (info && typeof info === "object") {
+      s.parentID =
+        typeof info.parentID === "string" && info.parentID.length > 0 ? info.parentID : null
+      s.parentResolved = true
+      // A request-level value (`x-opencode-agent` / context hook) is fresher
+      // than the session row: never let a later `session.get` clobber it.
+      if (
+        s.openCodeAgent === undefined &&
+        typeof info.agent === "string" &&
+        info.agent.length > 0
+      ) {
+        s.openCodeAgent = info.agent
+      }
+    }
+  }
+
+  /** Fetches the OpenCode session once to learn cwd / parentID / agent. */
+  private async ensureSessionIdentity(s: BridgeSession): Promise<void> {
+    if (s.parentResolved && s.cwdResolved) return
+    try {
+      const info = await Effect.runPromise(this.ctx.session.get({ sessionID: s.sessionID as any }))
+      this.noteSessionInfo(s, info)
+    } catch {}
+  }
+
+  /**
+   * Workspace used for `agy agent` discovery. Prefers a cwd already resolved
+   * from the real session; otherwise asks OpenCode (fresh child sessions are
+   * created with `defaultCwd` before their workspace is known). Never throws.
+   */
+  private async resolveSessionCwd(sessionID?: string): Promise<string> {
+    if (!sessionID) return this.defaultCwd
+    const s = this.sessions.get(sessionID)
+    if (s?.cwdResolved && s.cwd) return s.cwd
+    try {
+      const info = await Effect.runPromise(
+        this.ctx.session.get({ sessionID: sessionID as any }),
+      )
+      if (s) this.noteSessionInfo(s, info)
+      const dir = (info as any)?.location?.directory ?? (info as any)?.directory
+      if (typeof dir === "string" && dir.length > 0) return dir
+    } catch {}
+    return s?.cwd ?? this.defaultCwd
+  }
+
+  /**
+   * Refreshes the agent list for a workspace/session and reports the agent
+   * that session would spawn with. Read-only: never starts `agy acp`.
+   */
+  async listAvailableAgents(
+    sessionID?: string,
+  ): Promise<{ agents: string[]; defaultAgent: string | null }> {
+    let s: BridgeSession | undefined
+    if (sessionID && sessionID.length > 0) {
+      s = this.getOrCreateSession(sessionID)
+      try {
+        await this.hydrateSessionState(s)
+      } catch {}
+    }
+    const cwd = await this.resolveSessionCwd(sessionID)
+    try {
+      this.setAvailableAgents(await this.listAgentsFn(this.activeAccount, cwd))
+    } catch {}
+    return {
+      agents: [...this.availableAgents],
+      defaultAgent: this.resolveSessionAgent(s) ?? null,
+    }
+  }
+
   getState(sessionID: string): SessionPublicState {
     const s = this.sessions.get(sessionID)
     return {
@@ -1107,7 +1393,7 @@ export class SessionBridgeManager {
       codeModeEnabled: s?.codeModeEnabled ?? true,
       account: this.activeAccount,
       availableAccounts: listAgymAccounts(),
-      agent: this.activeAgent ?? null,
+      agent: this.resolveSessionAgent(s) ?? null,
       availableAgents: this.availableAgents,
       starting: Boolean(s?.startLock),
       acpSessionId: s?.acpSessionId ?? null,
@@ -1118,6 +1404,23 @@ export class SessionBridgeManager {
       lastError: s?.lastError ?? null,
       cooldownUntil: this.activeCooldownForSession(s)?.until ?? null,
     }
+  }
+
+  async getStateHydrated(sessionID: string): Promise<SessionPublicState> {
+    if (sessionID && sessionID.length > 0 && !this.isSessionDeleted(sessionID)) {
+      const s = this.getOrCreateSession(sessionID)
+      if (!s.storageHydrated) {
+        try {
+          await this.hydrateSessionState(s)
+        } catch {}
+      }
+      // Resolve root vs native subagent child (and the OpenCode agent) so the
+      // reported `agent` already reflects the effective resolution.
+      try {
+        await this.ensureSessionIdentity(s)
+      } catch {}
+    }
+    return this.getState(sessionID)
   }
 
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
@@ -1190,23 +1493,35 @@ export class SessionBridgeManager {
     // Agents are account-scoped (`agy agent` runs as the account), so refresh
     // the list and drop a selection the new account does not know.
     try {
-      this.availableAgents = await listAgents(next)
+      this.setAvailableAgents(await this.listAgentsFn(next, await this.resolveSessionCwd(sessionID)))
     } catch {}
-    const previousAgent = this.activeAgent
-    const canonical = canonicalAgentName(this.activeAgent, this.availableAgents)
-    if (this.activeAgent !== undefined && canonical === undefined) {
-      this.activeAgent = this.availableAgents[0] ?? undefined
+    const previousAgent = this.defaultAgent
+    const canonical = canonicalAgentName(this.defaultAgent, this.availableAgents)
+    if (this.defaultAgent !== undefined && canonical === undefined) {
+      this.defaultAgent = this.availableAgents[0] ?? undefined
     } else if (canonical !== undefined) {
-      this.activeAgent = canonical
+      this.defaultAgent = canonical
     }
-    if (this.activeAgent !== previousAgent) {
+    if (this.defaultAgent !== previousAgent) {
       // Persist the reconciled choice: otherwise the next reload restores an
       // agent the new account does not offer (or the old account's agent).
       try {
         await Effect.runPromise(
-          this.ctx.storage.set(AGENT_STORAGE_KEY, this.activeAgent ?? "none"),
+          this.ctx.storage.set(AGENT_STORAGE_KEY, this.defaultAgent ?? "none"),
         )
       } catch {}
+    }
+    // Per-session overrides are account-scoped too: drop (or canonicalize) any
+    // that the new account does not offer so the next spawn can't fail.
+    for (const s of this.sessions.values()) {
+      if (typeof s.agent !== "string") continue
+      const sessionCanonical = canonicalAgentName(s.agent, this.availableAgents)
+      if (this.availableAgents.length > 0 && !sessionCanonical) {
+        s.agent = null
+      } else if (sessionCanonical !== undefined) {
+        s.agent = sessionCanonical
+      }
+      await this.persistSessionPreference(s)
     }
     // Models/quota are account-scoped too: re-discover with the new account.
     void this.refreshModels({ force: true })
@@ -1214,6 +1529,7 @@ export class SessionBridgeManager {
         if (!this.disposed && catalogChanged) this.onCatalogChanged?.()
       })
       .catch(() => {})
+    this.notifyChanged(sessionID ?? "")
     return this.getState(sessionID ?? "")
   }
 
@@ -1222,26 +1538,42 @@ export class SessionBridgeManager {
       const raw = await Effect.runPromise(this.ctx.storage.get(AGENT_STORAGE_KEY))
       if (typeof raw === "string" && raw.trim()) {
         const trimmed = raw.trim()
-        this.activeAgent = trimmed.toLowerCase() === "none" ? undefined : trimmed
+        this.defaultAgent = trimmed.toLowerCase() === "none" ? undefined : trimmed
       }
     } catch {}
     try {
-      this.availableAgents = await listAgents(this.activeAccount)
+      this.setAvailableAgents(await this.listAgentsFn(this.activeAccount, this.defaultCwd))
     } catch {}
-    return this.activeAgent ?? null
+    return this.defaultAgent ?? null
   }
 
-  async getAgentInfo(): Promise<{
+  async getAgentInfo(sessionID?: string): Promise<{
     readonly agent: string | null
     readonly availableAgents: readonly string[]
   }> {
-    this.availableAgents = await listAgents(this.activeAccount)
+    let s: BridgeSession | undefined
+    if (sessionID && sessionID.length > 0) {
+      s = this.getOrCreateSession(sessionID)
+      // Restore the persisted per-session choice before reporting it (a fresh
+      // manager reports the agent correctly before the first turn).
+      try {
+        await this.hydrateSessionState(s)
+      } catch {}
+    }
+    this.setAvailableAgents(
+      await this.listAgentsFn(this.activeAccount, await this.resolveSessionCwd(sessionID)),
+    )
     return {
-      agent: this.activeAgent ?? null,
+      agent: this.resolveSessionAgent(s) ?? null,
       availableAgents: this.availableAgents,
     }
   }
 
+  /**
+   * Switches the agent for one OpenCode session (per-session override), or —
+   * when no session context is available — the manager-wide default for
+   * sessions that have not chosen their own agent.
+   */
   async setAgent(rawAgent: string, sessionID?: string): Promise<SessionPublicState> {
     const trimmed = rawAgent.trim()
     if (!trimmed) {
@@ -1252,7 +1584,9 @@ export class SessionBridgeManager {
       next = undefined
     } else {
       try {
-        this.availableAgents = await listAgents(this.activeAccount)
+        this.setAvailableAgents(
+          await this.listAgentsFn(this.activeAccount, await this.resolveSessionCwd(sessionID)),
+        )
       } catch {}
       const canonical = canonicalAgentName(trimmed, this.availableAgents)
       if (this.availableAgents.length > 0 && !canonical) {
@@ -1262,8 +1596,34 @@ export class SessionBridgeManager {
       }
       next = canonical ?? trimmed
     }
-    const changed = next !== this.activeAgent
-    this.activeAgent = next
+    const sid = sessionID && sessionID.length > 0 ? sessionID : undefined
+    if (sid) {
+      const s = this.getOrCreateSession(sid)
+      // Hydrate first so persisting the agent never drops the stored
+      // acpSessionId / codeModeEnabled of a not-yet-started session.
+      try {
+        await this.hydrateSessionState(s)
+      } catch {}
+      const prev = this.resolveSessionAgent(s)
+      s.agent = next ?? null
+      await this.persistSessionPreference(s)
+      // Only this session restarts: other live sessions keep their own agent
+      // and their `agy acp` processes untouched.
+      if ((next ?? undefined) !== prev) {
+        // The agent is a process flag, and `session/resume` restores the
+        // ORIGINAL session's agent (and therefore its toolset) — verified
+        // against agy: resuming a `--agent director` session on a proc without
+        // `--agent` still reports director's tools. So an agent switch must
+        // NOT resume: tear the session down and let the next turn start a
+        // fresh ACP session with the new agent, restoring the conversation
+        // through the plain-text handoff.
+        await this.resetSession(sid)
+      }
+      this.notifyChanged(sid)
+      return this.getState(sid)
+    }
+    const changed = next !== this.defaultAgent
+    this.defaultAgent = next
     try {
       await Effect.runPromise(
         this.ctx.storage.set(AGENT_STORAGE_KEY, next ?? "none"),
@@ -1276,7 +1636,8 @@ export class SessionBridgeManager {
         } catch {}
       }
       const spare = this.warmSpare
-      if (spare) {
+      // A spare is only reusable when it already matches the new default.
+      if (spare && spare.agent !== this.defaultAgent) {
         this.warmSpare = undefined
         this.intentionallyDisposed.add(spare.proc)
         this.activeProcs.delete(spare.proc)
@@ -1284,11 +1645,11 @@ export class SessionBridgeManager {
           await spare.proc.dispose()
         } catch {}
       }
-      for (const sid of [...this.sessions.keys()]) {
-        await this.restartSessionForResume(sid)
-      }
+      // Existing sessions keep their own state; sessions without an explicit
+      // override resolve through the new default on their next spawn.
     }
-    return this.getState(sessionID ?? "")
+    this.notifyChanged("")
+    return this.getState("")
   }
 
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
@@ -1360,6 +1721,7 @@ export class SessionBridgeManager {
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
+        s.installedAgent = undefined
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.settlingPrompt = undefined
@@ -1374,63 +1736,6 @@ export class SessionBridgeManager {
     }
     this.notifyChanged(sessionID)
     return this.getState(sessionID)
-  }
-
-  /**
-   * Restart `agy` for an agent switch while preserving the ACP session id and
-   * its storage record. The next turn resumes the existing session on a new
-   * proc (spawned with the new `--agent`) instead of closing it and replaying
-   * history through the plain-text handoff.
-   */
-  private async restartSessionForResume(sessionID: string): Promise<void> {
-    const s = this.sessions.get(sessionID)
-    if (!s) return
-    // Same barrier contract as resetSession: joiners must not read storage or
-    // spawn until the old proc is gone.
-    let releaseReset!: () => void
-    const resetGate = new Promise<void>((r) => {
-      releaseReset = r
-    })
-    const prevReset = s.resetLock
-    s.resetLock = resetGate
-    try {
-      if (prevReset) {
-        try {
-          await prevReset
-        } catch {}
-      }
-      // Invalidate any in-flight ensureAcpSession start (it was captured with
-      // the old agent) and wait for it to settle before tearing down.
-      s.startGeneration++
-      const inFlight = s.startLock
-      if (inFlight) {
-        try {
-          await inFlight
-        } catch {}
-      }
-      await this.handleInterrupt(sessionID, "Session restarted for agent switch")
-      if (s.proc) {
-        const proc = s.proc
-        this.intentionallyDisposed.add(proc)
-        // Clear before dispose so concurrent paths never observe a disposing
-        // proc as live.
-        s.proc = undefined
-        this.activeProcs.delete(proc)
-        await proc.dispose().catch(() => {})
-      }
-      s.lastModelId = undefined
-      s.lastModeApplied = undefined
-      s.lastError = null
-      s.lastContextUsed = undefined
-      s.settlingPrompt = undefined
-      this.untrackWarmedIdle(sessionID)
-      // Deliberately keep acpSessionId, acpToolsSignature, pendingFreshHandoff,
-      // and the storage record: the next turn resumes this session.
-    } finally {
-      if (s.resetLock === resetGate) s.resetLock = undefined
-      releaseReset()
-    }
-    this.notifyChanged(sessionID)
   }
 
   async deleteSession(sessionID: string): Promise<void> {
@@ -1745,7 +2050,7 @@ export class SessionBridgeManager {
   /**
    * Reads the per-session record, accepting both the legacy plain-string
    * `acpSessionId` and the current `{ acpSessionId, acpToolsSignature,
-   * codeModeEnabled }` JSON shape.
+   * codeModeEnabled, agent }` JSON shape.
    */
   private async readPersistedSession(
     sessionID: string,
@@ -1754,6 +2059,7 @@ export class SessionBridgeManager {
         readonly acpSessionId?: string
         readonly acpToolsSignature?: string
         readonly codeModeEnabled?: boolean
+        readonly agent?: string | null
       }
     | undefined
   > {
@@ -1765,6 +2071,7 @@ export class SessionBridgeManager {
         readonly acpSessionId?: unknown
         readonly acpToolsSignature?: unknown
         readonly codeModeEnabled?: unknown
+        readonly agent?: unknown
       }
       const acpSessionId =
         typeof rec.acpSessionId === "string" && rec.acpSessionId.length > 0
@@ -1776,8 +2083,22 @@ export class SessionBridgeManager {
           : undefined
       const codeModeEnabled =
         typeof rec.codeModeEnabled === "boolean" ? rec.codeModeEnabled : undefined
-      if (!acpSessionId && !acpToolsSignature && codeModeEnabled === undefined) return undefined
-      return { acpSessionId, acpToolsSignature, codeModeEnabled }
+      // `null` is meaningful (explicit "none"); absent means "no override".
+      const agent =
+        rec.agent === null
+          ? null
+          : typeof rec.agent === "string" && rec.agent.length > 0
+            ? rec.agent
+            : undefined
+      if (
+        !acpSessionId &&
+        !acpToolsSignature &&
+        codeModeEnabled === undefined &&
+        agent === undefined
+      ) {
+        return undefined
+      }
+      return { acpSessionId, acpToolsSignature, codeModeEnabled, agent }
     } catch {
       return undefined
     }
@@ -1872,6 +2193,11 @@ export class SessionBridgeManager {
         if (typeof record.codeModeEnabled === "boolean" && !s.codeModeExplicit) {
           s.codeModeEnabled = record.codeModeEnabled
         }
+        // Restore the per-session agent choice. `undefined` in memory means
+        // "no override", so only fill it when nothing explicit exists yet.
+        if (record.agent !== undefined && s.agent === undefined) {
+          s.agent = record.agent
+        }
       }
       s.storageHydrated = true
     })().finally(() => {
@@ -1897,6 +2223,10 @@ export class SessionBridgeManager {
       }
       if (typeof extra?.codeModeEnabled === "boolean") {
         payload.codeModeEnabled = extra.codeModeEnabled
+      }
+      const session = this.sessions.get(sessionID)
+      if (session && session.agent !== undefined) {
+        payload.agent = session.agent
       }
       await Effect.runPromise(
         this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, payload as unknown as any),
@@ -1927,8 +2257,31 @@ export class SessionBridgeManager {
   ): Promise<void> {
     if (this.isSessionDeleted(sessionID)) return
     try {
+      const s = this.sessions.get(sessionID)
+      const payload: Record<string, unknown> = { codeModeEnabled }
+      if (s && s.agent !== undefined) payload.agent = s.agent
       await Effect.runPromise(
-        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, { codeModeEnabled }),
+        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, payload as unknown as any),
+      )
+    } catch {}
+  }
+
+  /**
+   * Merges the session's in-memory preference + identity into its storage
+   * record without dropping fields another path already persisted.
+   */
+  private async persistSessionPreference(s: BridgeSession): Promise<void> {
+    if (this.isSessionDeleted(s.sessionID)) return
+    try {
+      const payload: Record<string, unknown> = { codeModeEnabled: s.codeModeEnabled }
+      if (s.acpSessionId) payload.acpSessionId = s.acpSessionId
+      if (s.acpToolsSignature) payload.acpToolsSignature = s.acpToolsSignature
+      if (s.agent !== undefined) payload.agent = s.agent
+      await Effect.runPromise(
+        this.ctx.storage.set(
+          `${STORAGE_KEY_PREFIX}${s.sessionID}`,
+          payload as unknown as any,
+        ),
       )
     } catch {}
   }
@@ -2051,18 +2404,25 @@ export class SessionBridgeManager {
         const info = await Effect.runPromise(
           this.ctx.session.get({ sessionID: s.sessionID as any }),
         )
-        const dir = (info as any)?.location?.directory ?? (info as any)?.directory
-        if (typeof dir === "string" && dir.length > 0) {
-          s.cwd = dir
-        }
+        this.noteSessionInfo(s, info)
       } catch {}
 
       if (this.disposed) throw new PluginDisposedError()
+      // Restore the persisted per-session record (agent / id / tools / Code
+      // Mode) BEFORE choosing a proc: the agent to spawn with is part of it.
+      await this.hydrateSessionState(s)
+      if (this.disposed) throw new PluginDisposedError()
+      if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
+      // Hydration may have restored the persisted Code Mode choice; adopt it as
+      // the baseline for the rest of this start.
+      startCodeMode = s.codeModeEnabled
+      const targetAgent = this.resolveSessionAgent(s)
       let disposedByBridge = false
       // Reuse the session's live proc when it survived a soft handoff reset
       // (no respawn/re-auth: MCP servers attach per session/new). Otherwise
-      // claim a pre-warmed spare when it matches this session's cwd (already
-      // initialize()d + authenticate()d, mode-agnostic). Otherwise spawn fresh.
+      // claim a pre-warmed spare when it matches this session's cwd AND agent
+      // AND account (already initialize()d + authenticate()d, mode-agnostic).
+      // Otherwise spawn fresh.
       let proc: AcpProcess
       let claimedSpare = false
       let reusedLiveProc = false
@@ -2070,7 +2430,14 @@ export class SessionBridgeManager {
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc
         reusedLiveProc = true
-      } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
+      } else if (
+        spare &&
+        !spare.proc.isClosed &&
+        spare.cwd === s.cwd &&
+        spare.agent === targetAgent &&
+        spare.account === this.activeAccount &&
+        !spare.holder.owner
+      ) {
         this.warmSpare = undefined
         spare.holder.owner = s
         proc = spare.proc
@@ -2078,7 +2445,7 @@ export class SessionBridgeManager {
       } else {
         proc = this.createProcFn({
           cwd: s.cwd,
-          agent: this.activeAgent,
+          agent: targetAgent,
           account: this.activeAccount,
           dangerouslySkipPermissions: true,
           onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
@@ -2109,16 +2476,6 @@ export class SessionBridgeManager {
         // Unbounded waits above (initialize/authenticate, possibly gated for a
         // long time): re-check before touching storage or the ACP session.
         throwIfStale()
-        // Restore the persisted session id/signature/catalog now, after the
-        // reset barrier and proc init but BEFORE resume/newSession. The
-        // persisted tool contract also lets a warm restart resume instead of
-        // comparing against "code:__missing__" before the first context hook.
-        await this.hydrateSessionState(s)
-        if (this.disposed) throw new PluginDisposedError()
-        if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
-        // Hydration may have restored the persisted Code Mode choice; adopt it
-        // as the baseline for the rest of this start.
-        startCodeMode = s.codeModeEnabled
         const codeModeEnabled = s.codeModeEnabled
         let relayUrl = ""
         if (codeModeEnabled) {
@@ -2195,6 +2552,7 @@ export class SessionBridgeManager {
         s.proc = proc
         s.acpSessionId = String(res.sessionId)
         s.acpToolsSignature = currentSignature
+        s.installedAgent = targetAgent ?? null
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
         // failed) owns no server-side history: arm the text-handoff restore
@@ -2344,6 +2702,7 @@ export class SessionBridgeManager {
       s.activeTurn = undefined
     }
     if (s.proc === proc) s.proc = undefined
+    s.installedAgent = undefined
     this.notifyChanged(s.sessionID)
   }
 
@@ -2365,7 +2724,7 @@ export class SessionBridgeManager {
 
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
     // Always allow the internal MCP relay inside ACP: OpenCode itself enforces real permissions when running the tool!
-    if (toolName.startsWith("mcp_oc_")) {
+    if (isRelayedOcCall(toolName, params.toolCall?.rawInput, params.toolCall?.title)) {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -2877,8 +3236,10 @@ export class SessionBridgeManager {
       let displayName = turn.activeNativeTools.get(callId)
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
-        // Relayed MCP calls already have their own OpenCode tool parts.
-        if (name.startsWith("mcp_oc_")) {
+        // Relayed MCP calls (including agy's lazy `call_mcp_tool` wrapper)
+        // already have their own OpenCode tool parts; tracking one as a
+        // native tool would block the flush and deadlock the turn.
+        if (isRelayedOcCall(name, update.rawInput ?? update.args, update.title)) {
           turn.relayedUpdateIds.add(callId)
           return
         }
@@ -3103,6 +3464,7 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        const openCodeAgent = String(hdrs["x-opencode-agent"] ?? "") || undefined
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
@@ -3174,6 +3536,12 @@ export class SessionBridgeManager {
             ),
           }
         }
+
+        // Resolve the effective agy agent from the OpenCode agent BEFORE a warm
+        // spare is claimed or `agy acp` is spawned. A live session switched via
+        // /agent is reset here (same semantics as the setAgent RPC) only when
+        // the effective agent actually changed.
+        await bridge.reconcileSessionAgent(s, openCodeAgent)
 
         await bridge.loadPersistedCooldown()
 

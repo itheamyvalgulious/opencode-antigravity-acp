@@ -626,28 +626,46 @@ export function resolveAgyBinaryForAccount(
  * Lists the agents `agy` knows about by running `agy agent` (one name per
  * line). Falls back to `["director"]` when the command is missing or fails so
  * callers always have a usable validation set.
+ *
+ * `cwd` scopes discovery to a workspace: `agy agent` also lists agents defined
+ * under `<cwd>/.agents/agents/<name>/agent.md`. It works for the sudo path too
+ * (sudo keeps the caller's cwd unless `-i`/`--login` asks for a new one).
  */
-export function listAgents(account?: string): Promise<string[]> {
+export function listAgents(account?: string, cwd?: string): Promise<string[]> {
   const target = resolveAgyBinaryForAccount(account)
-  return new Promise((resolve) => {
-    execFile(
-      target.command,
-      [...target.prefixArgs, "agent"],
-      // `sudo` must keep its env_reset (see AcpProcess); direct spawns get the
-      // scrubbed OAuth env just like `agy acp`.
-      { timeout: 10_000, env: target.useSudo ? undefined : buildAgySpawnEnv() },
-      (err, stdout) => {
-        if (err) {
-          resolve(["director"])
-          return
-        }
-        const agents = stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter(Boolean)
-        resolve(agents.length > 0 ? agents : ["director"])
-      },
-    )
+  // A cwd that does not exist (or is unreadable for the sudo target) makes
+  // execFile fail before `agy agent` runs; fall back to workspace-less
+  // discovery instead of losing the global list.
+  const workdir = cwd && fs.existsSync(cwd) ? cwd : undefined
+  const run = (dir: string | undefined): Promise<string[]> =>
+    new Promise((resolve) => {
+      execFile(
+        target.command,
+        [...target.prefixArgs, "agent"],
+        // `sudo` must keep its env_reset (see AcpProcess); direct spawns get the
+        // scrubbed OAuth env just like `agy acp`.
+        {
+          timeout: 10_000,
+          env: target.useSudo ? undefined : buildAgySpawnEnv(),
+          ...(dir ? { cwd: dir } : {}),
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve([])
+            return
+          }
+          const agents = stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+          resolve(agents)
+        },
+      )
+    })
+  return run(workdir).then(async (agents) => {
+    let found = agents
+    if (found.length === 0 && workdir) found = await run(undefined)
+    return found.length > 0 ? found : ["director"]
   })
 }
 

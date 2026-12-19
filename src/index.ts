@@ -42,6 +42,36 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
   }))
 }
 
+/**
+ * Registers every discovered `agy agent` as a native OpenCode subagent named
+ * `agy-<name>`. The native `subagent` tool then runs the child on the parent's
+ * `antigravity-acp/*` model with the matching `agy --agent <name>` selection,
+ * without `opencode-extended-subagent` having to call `setAgent` first.
+ *
+ * Only `agy-`-prefixed ids are touched, so user/built-in OpenCode agents are
+ * never overwritten. `editor.update` creates the agent when it does not exist.
+ */
+export function registerAgySubagents(
+  editor: { update: (id: string, update: (agent: any) => void) => void },
+  agentNames: readonly string[],
+): void {
+  const seen = new Set<string>()
+  for (const raw of agentNames) {
+    const name = typeof raw === "string" ? raw.trim() : ""
+    if (!name) continue
+    const id = `agy-${name}`
+    const key = id.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    editor.update(id, (agent) => {
+      agent.name = id
+      agent.description = `Antigravity agy agent "${name}" — runs \`agy --agent ${name}\` on antigravity-acp/* models.`
+      agent.mode = "subagent"
+      agent.hidden = false
+    })
+  }
+}
+
 function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
@@ -62,9 +92,15 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-      const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+      let emitStateUpdated: ((sessionID: string) => void) | undefined
+      const bridge = new SessionBridgeManager(ctx, ctx.location.directory, (sessionID) => emitStateUpdated?.(sessionID), {
         onCatalogChanged: () => {
           Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
+        },
+        // `agy agent` discovery is lazy/refreshable (account switch, RPC list):
+        // re-run transforms so `agy-<name>` subagents track the real list.
+        onAgentsChanged: () => {
+          Effect.runFork(ctx.agent.reload().pipe(Effect.catch(() => Effect.void)))
         },
       })
 
@@ -73,6 +109,15 @@ export default Plugin.define({
       const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels())
       yield* Effect.promise(() => bridge.loadSavedAccount())
       yield* Effect.promise(() => bridge.loadSavedAgent())
+
+      // Native OpenCode subagents: one `agy-<name>` agent per discovered
+      // `agy agent`, so `subagent(agent: "agy-director")` on an
+      // antigravity-acp/* model resolves to `agy --agent director` with no
+      // out-of-band setAgent call. The transform reruns on agent discovery
+      // changes (see onAgentsChanged above).
+      yield* ctx.agent.transform((editor) => {
+        registerAgySubagents(editor, bridge.getAvailableAgents())
+      })
 
       yield* ctx.provider.transform((editor) => {
         if (editor.get(ACP_PROVIDER_ID as any)) {
@@ -166,11 +211,15 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      yield* ctx.rpc.register(AcpRpc, {
+      const rpcReg = yield* ctx.rpc.register(AcpRpc, {
         getState: (input) => {
           const { sessionID } = input as { sessionID: string }
-          return Effect.sync(() => bridge.getState(sessionID))
+          return Effect.promise(() => bridge.getStateHydrated(sessionID))
         },
+        listAgents: (input) =>
+          Effect.promise(() =>
+            bridge.listAvailableAgents((input as { sessionID?: string } | undefined)?.sessionID),
+          ),
         setMode: (input) => {
           const { sessionID, mode } = input as {
             sessionID: string
@@ -215,96 +264,27 @@ export default Plugin.define({
           }).pipe(Effect.orDie),
       })
 
-      yield* ctx.command.transform((editor) => {
-        editor.add({
-          name: "agy-account",
-          description:
-            "View or switch the agym account used by Antigravity ACP (e.g. /agy-account [ithea|0|agy1|1|agy2|2])",
-          execute: (input) =>
-            Effect.gen(function* () {
-              const arg = (input.prompt?.text ?? "").trim()
-              if (!arg) {
-                const info = bridge.getAccountInfo()
-                yield* ctx.session
-                  .synthetic({
-                    sessionID: input.sessionID,
-                    text: `Current Antigravity ACP account: **${info.account}** (available: ${info.availableAccounts.join(", ")}). Use \`/agy-account <name|index>\` to switch.`,
-                    resume: false,
-                  })
-                  .pipe(Effect.catch(() => Effect.void))
-                return
-              }
-              const result = yield* Effect.promise(async () => {
-                try {
-                  const res = await bridge.setAccount(arg, input.sessionID)
-                  return {
-                    ok: true as const,
-                    text: `Switched Antigravity ACP account to **${res.account}** (available: ${res.availableAccounts.join(", ")}). Session reset so the next turn uses ${res.account}.`,
-                  }
-                } catch (err) {
-                  const msg = err instanceof Error ? err.message : String(err)
-                  return {
-                    ok: false as const,
-                    text: `Failed to switch Antigravity ACP account to "${arg}": ${msg}`,
-                  }
-                }
-              })
-              yield* ctx.session
-                .synthetic({
-                  sessionID: input.sessionID,
-                  text: result.text,
-                  resume: false,
-                })
-                .pipe(Effect.catch(() => Effect.void))
-            }),
-        })
-        editor.add({
-          name: "agy-agent",
-          description:
-            "View or switch the agy agent used by Antigravity ACP (e.g. /agy-agent [director|none])",
-          execute: (input) =>
-            Effect.gen(function* () {
-              const arg = (input.prompt?.text ?? "").trim()
-              if (!arg) {
-                const info = yield* Effect.promise(() => bridge.getAgentInfo())
-                const current = info.agent ?? "none (no --agent flag)"
-                const available = [...info.availableAgents, "none"].join(", ")
-                yield* ctx.session
-                  .synthetic({
-                    sessionID: input.sessionID,
-                    text: `Current Antigravity ACP agent: **${current}** (available: ${available}). Use \`/agy-agent <name|none>\` to switch.`,
-                    resume: false,
-                  })
-                  .pipe(Effect.catch(() => Effect.void))
-                return
-              }
-              const result = yield* Effect.promise(async () => {
-                try {
-                  const res = await bridge.setAgent(arg, input.sessionID)
-                  const applied = res.agent ?? "none (no --agent flag)"
-                  const available = [...res.availableAgents, "none"].join(", ")
-                  return {
-                    ok: true as const,
-                    text: `Switched Antigravity ACP agent to **${applied}** (available: ${available}). agy will restart on the next turn and resume the session with ${applied}.`,
-                  }
-                } catch (err) {
-                  const msg = err instanceof Error ? err.message : String(err)
-                  return {
-                    ok: false as const,
-                    text: `Failed to switch Antigravity ACP agent to "${arg}": ${msg}`,
-                  }
-                }
-              })
-              yield* ctx.session
-                .synthetic({
-                  sessionID: input.sessionID,
-                  text: result.text,
-                  resume: false,
-                })
-                .pipe(Effect.catch(() => Effect.void))
-            }),
-        })
-      })
+      emitStateUpdated = (sessionID) => {
+        const st = bridge.getState(sessionID)
+        Effect.runFork(
+          rpcReg.events
+            .emit("updated", {
+              sessionID,
+              agent: st.agent,
+              mode: st.mode,
+              connected: st.connected,
+              busy: st.busy,
+            })
+            .pipe(Effect.catch(() => Effect.void)),
+        )
+      }
+
+      // The /acp-agent, /agy-agent, /acp-account and /agy-account commands are
+      // registered by the TUI half (tui.ts). Only the TUI client owns
+      // `session.shell`, which is what writes the deterministic `!cmd`-style
+      // transcript message; the server-side Effect context has no shell API,
+      // so a command registered here could only queue an invisible synthetic
+      // notice. The desktop GUI registers its own Command entries.
 
       if (cacheStatus.stale) {
         yield* Effect.forkScoped(
