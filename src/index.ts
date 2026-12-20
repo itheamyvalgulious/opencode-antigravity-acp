@@ -9,7 +9,53 @@ import {
 import { AcpRpc } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 
-function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
+/**
+ * Official USD-per-1M-token list pricing for Antigravity models, in OpenCode v2
+ * `cost` array format. Sources: Google Vertex AI Gemini pricing
+ * (cloud.google.com/vertex-ai/generative-ai/pricing), Anthropic Claude pricing
+ * (via models.dev `anthropic` catalog), and Devin's published GPT-OSS 120B rate.
+ * Internal `gemini-pro-orchestrator-*` routes bill at Gemini Pro list pricing.
+ */
+const ACP_MODEL_COSTS: Readonly<Record<string, readonly unknown[]>> = {
+  "gemini-4-neon": [{ input: 3, output: 15, cache: { read: 0.15, write: 0 } }],
+  "gemini-4-argon": [{ input: 4, output: 20, cache: { read: 0.2, write: 0 } }],
+  "gemini-4-carbon": [{ input: 4, output: 20, cache: { read: 0.2, write: 0 } }],
+  "gemini-4-hydrogen": [{ input: 1.5, output: 7.5, cache: { read: 0.075, write: 0 } }],
+  "gemini-3.8-flash": [{ input: 1.5, output: 7.5, cache: { read: 0.15, write: 0 } }],
+  "gemini-pro-orchestrator-neon": [
+    { input: 2, output: 12, cache: { read: 0.2, write: 0 } },
+    {
+      tier: { type: "context", size: 200000 },
+      input: 4,
+      output: 18,
+      cache: { read: 0.4, write: 0 },
+    },
+  ],
+  "gemini-pro-orchestrator-g1-pro": [
+    { input: 2, output: 12, cache: { read: 0.2, write: 0 } },
+    {
+      tier: { type: "context", size: 200000 },
+      input: 4,
+      output: 18,
+      cache: { read: 0.4, write: 0 },
+    },
+  ],
+  "claude-opus-5-5": [{ input: 4, output: 20, cache: { read: 0.2, write: 5 } }],
+  "claude-sonnet-5-5": [{ input: 2, output: 10, cache: { read: 0.1, write: 2.5 } }],
+  "gpt-oss-120b-medium": [{ input: 0.15, output: 0.6, cache: { read: 0.07, write: 0 } }],
+}
+
+export function modelCostFor(id: string): readonly unknown[] {
+  const exact = ACP_MODEL_COSTS[id]
+  if (exact) return exact
+  // Allow suffixed ids (e.g. "claude-opus-5-5-high") to fall back to the base.
+  const base = Object.keys(ACP_MODEL_COSTS)
+    .filter((key) => id.startsWith(`${key}-`))
+    .sort((a, b) => b.length - a.length)[0]
+  return base ? ACP_MODEL_COSTS[base]! : []
+}
+
+export function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
     id: m.id,
     modelID: m.id,
@@ -32,7 +78,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     },
     variants: m.variants.map((v) => ({ id: v.id })),
     time: { released: 0 },
-    cost: [],
+    cost: modelCostFor(m.family ?? m.id),
     status: "active",
     enabled: true,
     limit: {

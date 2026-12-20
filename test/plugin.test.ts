@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Effect, Stream } from "effect"
-import acpPlugin from "../src/index.js"
+import acpPlugin, { buildModelEntries, modelCostFor } from "../src/index.js"
 import { buildShellEchoCommand, formatAcpStatusLine, paletteOf, shellQuote } from "../tui.ts"
 import {
   AgyNotFoundError,
@@ -1042,6 +1042,55 @@ describe("Persisted MCP tool catalog across restarts", () => {
     } finally {
       await bridge2.disposeAll()
     }
+  })
+})
+
+describe("Antigravity model cost tables", () => {
+  test("buildModelEntries attaches official per-model cost tiers", () => {
+    const entries = buildModelEntries(FALLBACK_MODELS, "test-generation")
+    expect(entries).toHaveLength(FALLBACK_MODELS.length)
+
+    for (const entry of entries) {
+      expect(Array.isArray(entry.cost)).toBe(true)
+      expect(entry.cost.length).toBeGreaterThan(0)
+      const base = entry.cost[0]
+      expect(base.input).toBeGreaterThan(0)
+      expect(base.output).toBeGreaterThan(0)
+      expect(typeof base.cache.read).toBe("number")
+      expect(typeof base.cache.write).toBe("number")
+    }
+
+    const byId = new Map(entries.map((entry) => [entry.id, entry]))
+    expect(byId.get("gemini-4-neon")!.cost[0]).toEqual({
+      input: 3,
+      output: 15,
+      cache: { read: 0.15, write: 0 },
+    })
+    expect(byId.get("gemini-4-argon")!.cost[0]).toMatchObject({ input: 4, output: 20 })
+    expect(byId.get("gemini-3.8-flash")!.cost[0]).toMatchObject({ input: 1.5, output: 7.5 })
+    expect(byId.get("claude-opus-5-5")!.cost[0]).toEqual({
+      input: 4,
+      output: 20,
+      cache: { read: 0.2, write: 5 },
+    })
+    expect(byId.get("claude-sonnet-5-5")!.cost[0]).toMatchObject({
+      input: 2,
+      output: 10,
+      cache: { read: 0.1, write: 2.5 },
+    })
+
+    for (const id of ["gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-g1-pro"]) {
+      const tiers = byId.get(id)!.cost
+      expect(tiers).toHaveLength(2)
+      expect(tiers[1].tier).toEqual({ type: "context", size: 200000 })
+      expect(tiers[1].input).toBeGreaterThan(tiers[0].input)
+    }
+  })
+
+  test("modelCostFor falls back to base family pricing and defaults to empty", () => {
+    expect(modelCostFor("claude-opus-5-5-high")[0]).toMatchObject({ input: 4, output: 20 })
+    expect(modelCostFor("gemini-4-hydrogen-xhigh")[0]).toMatchObject({ input: 1.5, output: 7.5 })
+    expect(modelCostFor("totally-unknown-model")).toEqual([])
   })
 })
 
