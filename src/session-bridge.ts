@@ -14,6 +14,7 @@ import {
   FALLBACK_MODELS,
   buildModelCatalog,
   discoverAcpModels,
+  fetchAgyUsage,
   getMainUsername,
   listAgents,
   listAgymAccounts,
@@ -40,6 +41,11 @@ import {
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
+import {
+  quotaBucketForModel,
+  type AcpUsageSnapshot,
+  type QuotaBucket,
+} from "./rpc.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -370,7 +376,8 @@ const MAX_DELETED_SESSION_TOMBSTONES = 1024
  */
 const MAX_IDLE_WARMED_SESSIONS = 2
 
-export type QuotaBucket = "claude-gpt" | "gemini" | "other"
+/** Re-exported for callers/tests that historically imported it from here. */
+export { quotaBucketForModel, type QuotaBucket } from "./rpc.js"
 
 type CooldownBucket = QuotaBucket | "global"
 
@@ -384,15 +391,15 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
 
 /**
- * Maps a model ID to its upstream quota pool. Claude & GPT models share one
- * pool, Gemini & Orchestrator models share another, everything else is "other".
+ * `agy usage` hits the network and takes several seconds, so its result is
+ * cached per account. Passive reads reuse the cache for this long; an explicit
+ * `force` refresh is additionally rate-limited by USAGE_MIN_REFRESH_MS.
  */
-export function quotaBucketForModel(modelID: string): QuotaBucket {
-  const id = (modelID ?? "").toLowerCase()
-  if (id.includes("claude") || id.includes("gpt")) return "claude-gpt"
-  if (id.includes("gemini") || id.includes("orchestrator")) return "gemini"
-  return "other"
-}
+const USAGE_CACHE_TTL_MS = 5 * 60_000
+const USAGE_MIN_REFRESH_MS = 30_000
+
+const emptyUsage = (): AcpUsageSnapshot => ({ fetchedAt: 0, groups: [] })
+
 
 /**
  * Fatal/auth-level errors trip the "global" cooldown (all models blocked).
@@ -589,6 +596,12 @@ export class SessionBridgeManager {
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
   /** Injectable `agy agent` discovery (account + optional workspace cwd). */
   private listAgentsFn: (account?: string, cwd?: string) => Promise<string[]>
+  /** Injectable `agy usage` reader; defaults to the real CLI call. */
+  private readUsageFn: (account?: string) => Promise<AcpUsageSnapshot | null>
+  /** Last successful `agy usage` result, keyed by the account it describes. */
+  private usageCache?: { account: string; snapshot: AcpUsageSnapshot; at: number }
+  /** In-flight usage fetch, deduped per account (the CLI takes seconds). */
+  private usageInFlight?: { account: string; promise: Promise<AcpUsageSnapshot | null> }
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
   private cooldownLoadPromise?: Promise<void> | null
   private disposed = false
@@ -630,6 +643,8 @@ export class SessionBridgeManager {
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       /** Injectable agent discovery for tests; defaults to real `listAgents`. */
       readonly listAgents?: (account?: string, cwd?: string) => Promise<string[]>
+      /** Injectable `agy usage` reader for tests; defaults to `fetchAgyUsage`. */
+      readonly readUsage?: (account?: string) => Promise<AcpUsageSnapshot | null>
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -639,6 +654,7 @@ export class SessionBridgeManager {
       options?.discoverModels ?? ((cwd, account) => discoverAcpModels(cwd, { account }))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.listAgentsFn = options?.listAgents ?? listAgents
+    this.readUsageFn = options?.readUsage ?? fetchAgyUsage
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -1385,6 +1401,47 @@ export class SessionBridgeManager {
     }
   }
 
+  /**
+   * Quota usage for the active account (`agy usage`), cached for
+   * USAGE_CACHE_TTL_MS.
+   */
+  async getUsage(options?: { force?: boolean }): Promise<AcpUsageSnapshot> {
+    const account = this.activeAccount
+    const now = Date.now()
+    const cached = this.usageCache
+    if (cached && cached.account === account) {
+      const age = now - cached.at
+      // Fresh cache wins unless a refresh is explicitly requested; a force
+      // refresh within the floor still reuses the cache so a burst of turn
+      // events can't spawn an `agy` process each time.
+      if ((age < USAGE_CACHE_TTL_MS && !options?.force) || age < USAGE_MIN_REFRESH_MS) {
+        return cached.snapshot
+      }
+    }
+    const inFlight = this.usageInFlight
+    if (inFlight && inFlight.account === account) {
+      const snapshot = await inFlight.promise.catch(() => null)
+      if (snapshot) return snapshot
+      return cached && cached.account === account ? cached.snapshot : emptyUsage()
+    }
+    const promise = this.readUsageFn(account).catch(() => null)
+    this.usageInFlight = { account, promise }
+    try {
+      const snapshot = await promise
+      if (snapshot && !this.disposed && this.activeAccount === account) {
+        this.usageCache = { account, snapshot, at: Date.now() }
+        return snapshot
+      }
+      // Failed, or the account changed mid-flight: only keep an older snapshot
+      // when it still describes this account.
+      const previous = this.usageCache
+      if (previous && previous.account === account) return previous.snapshot
+      return emptyUsage()
+    } finally {
+      if (this.usageInFlight?.promise === promise) this.usageInFlight = undefined
+    }
+  }
+
   getState(sessionID: string): SessionPublicState {
     const s = this.sessions.get(sessionID)
     return {
@@ -1472,6 +1529,9 @@ export class SessionBridgeManager {
       await Effect.runPromise(this.ctx.storage.set(ACCOUNT_STORAGE_KEY, next))
     } catch {}
     if (changed) {
+      // Quota is account-scoped: drop the previous account's cached usage so
+      // the sidebar can't show stale numbers for the new identity.
+      this.usageCache = undefined
       if (this.warmSpareLock) {
         try {
           await this.warmSpareLock

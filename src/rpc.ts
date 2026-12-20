@@ -2,6 +2,79 @@ import type { Rpc } from "@opencode/plugin/rpc"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
+/** Upstream quota pool a model draws from. */
+export type QuotaBucket = "claude-gpt" | "gemini" | "other"
+
+/**
+ * Maps a model ID to its upstream quota pool. Claude & GPT models share one
+ * pool, Gemini & Orchestrator models share another, everything else is "other".
+ * The `agy usage` groups report one entry per pool.
+ */
+export function quotaBucketForModel(modelID: string): QuotaBucket {
+  const id = (modelID ?? "").toLowerCase()
+  if (id.includes("claude") || id.includes("gpt")) return "claude-gpt"
+  if (id.includes("gemini") || id.includes("orchestrator")) return "gemini"
+  return "other"
+}
+
+/**
+ * Normalized `agy usage` quota data. One bucket is a rolling window of a quota
+ * pool (weekly or 5-hour); `remainingFraction` is the fraction still available
+ * (1 = untouched) and `resetTime` is the ISO timestamp at which the window
+ * fully refills (`null` when the bucket is disabled or the time is unknown).
+ */
+export interface AcpUsageBucket {
+  readonly id: string
+  readonly window: string
+  readonly remainingFraction: number
+  readonly resetTime: string | null
+  readonly disabled: boolean
+}
+
+export interface AcpUsageGroup {
+  readonly name: string
+  readonly buckets: readonly AcpUsageBucket[]
+}
+
+export interface AcpUsageSnapshot {
+  /** Epoch ms of the successful `agy usage` call; 0 = never fetched. */
+  readonly fetchedAt: number
+  readonly groups: readonly AcpUsageGroup[]
+}
+
+const usageBucketSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    window: { type: "string" },
+    remainingFraction: { type: "number" },
+    resetTime: { anyOf: [{ type: "string" }, { type: "null" }] },
+    disabled: { type: "boolean" },
+  },
+  required: ["id", "window", "remainingFraction", "resetTime", "disabled"],
+  additionalProperties: false,
+} as const
+
+const usageGroupSchema = {
+  type: "object",
+  properties: {
+    name: { type: "string" },
+    buckets: { type: "array", items: usageBucketSchema },
+  },
+  required: ["name", "buckets"],
+  additionalProperties: false,
+} as const
+
+const usageSchema = {
+  type: "object",
+  properties: {
+    fetchedAt: { type: "number" },
+    groups: { type: "array", items: usageGroupSchema },
+  },
+  required: ["fetchedAt", "groups"],
+  additionalProperties: false,
+} as const
+
 export interface AcpSessionState {
   readonly sessionID: string
   readonly mode: AcpMode
@@ -169,6 +242,16 @@ export const AcpRpc = {
         required: ["modelCount"],
         additionalProperties: false,
       },
+    },
+    getUsage: {
+      input: {
+        type: "object",
+        properties: {
+          force: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      output: usageSchema,
     },
   },
   events: {

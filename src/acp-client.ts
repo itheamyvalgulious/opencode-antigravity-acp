@@ -3,6 +3,11 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { StringDecoder } from "node:string_decoder"
+import type {
+  AcpUsageBucket,
+  AcpUsageGroup,
+  AcpUsageSnapshot,
+} from "./rpc.js"
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
@@ -666,6 +671,150 @@ export function listAgents(account?: string, cwd?: string): Promise<string[]> {
     let found = agents
     if (found.length === 0 && workdir) found = await run(undefined)
     return found.length > 0 ? found : ["director"]
+  })
+}
+
+/** Timeout for `agy usage`; it hits the network and typically takes ~8s. */
+const AGY_USAGE_TIMEOUT_MS = 30_000
+const AGY_USAGE_MAX_BUFFER = 4 * 1024 * 1024
+
+const clampFraction = (value: unknown): number => {
+  const n = typeof value === "number" ? value : Number(value)
+  if (!Number.isFinite(n)) return 0
+  return Math.min(1, Math.max(0, n))
+}
+
+const normalizeWindow = (id: string, name: string): string => {
+  const hay = `${id} ${name}`.toLowerCase()
+  if (hay.includes("week")) return "weekly"
+  if (hay.includes("5h") || hay.includes("5 h") || hay.includes("five")) return "5h"
+  return id || name || "quota"
+}
+
+const normalizeResetTime = (value: unknown): string | null => {
+  if (typeof value !== "string" || !value.trim()) return null
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? value : null
+}
+
+type RawUsageBucket = Record<string, unknown>
+type RawUsageGroup = Record<string, unknown>
+
+function normalizeBucket(raw: RawUsageBucket): AcpUsageBucket | null {
+  const id = typeof raw.id === "string" ? raw.id : ""
+  const name = typeof raw.name === "string" ? raw.name : ""
+  if (!id && !name) return null
+  return {
+    id: id || name,
+    window: normalizeWindow(id, name),
+    remainingFraction: clampFraction(
+      raw.remaining_fraction ?? raw.remainingFraction ?? 0,
+    ),
+    resetTime: normalizeResetTime(raw.reset_time ?? raw.resetTime),
+    disabled: Boolean(raw.disabled),
+  }
+}
+
+function normalizeGroup(raw: RawUsageGroup): AcpUsageGroup | null {
+  const name = typeof raw.name === "string" ? raw.name : ""
+  const rawBuckets = Array.isArray(raw.buckets) ? (raw.buckets as RawUsageBucket[]) : []
+  const buckets = rawBuckets
+    .map(normalizeBucket)
+    .filter((b): b is AcpUsageBucket => b !== null)
+  if (!name || buckets.length === 0) return null
+  return { name, buckets }
+}
+
+/**
+ * Parses the plain-text `agy usage` response (tab-separated lines:
+ * `group \t label \t value \t reset`). Used only when the JSON payload has no
+ * structured groups (older/alternate output shapes).
+ */
+function parseUsageText(response: string): readonly AcpUsageGroup[] {
+  const byName = new Map<string, AcpUsageBucket[]>()
+  for (const line of response.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const parts = line.split("\t").map((p) => p.trim())
+    const [groupName, label, value, reset] = parts
+    if (!groupName || !label || !value) continue
+    const percent = value.endsWith("%") ? Number.parseFloat(value) : Number.NaN
+    const disabled = value.toLowerCase() === "disabled"
+    if (!disabled && !Number.isFinite(percent)) continue
+    const bucket: AcpUsageBucket = {
+      id: normalizeWindow("", label),
+      window: normalizeWindow("", label),
+      remainingFraction: disabled ? 0 : clampFraction(percent / 100),
+      resetTime: normalizeResetTime(reset),
+      disabled,
+    }
+    const list = byName.get(groupName) ?? []
+    list.push(bucket)
+    byName.set(groupName, list)
+  }
+  return [...byName.entries()].map(([name, buckets]) => ({ name, buckets }))
+}
+
+/**
+ * Normalizes `agy usage --json` output into the shared usage shape. Accepts the
+ * structured `command.data.groups` first, falls back to a top-level `groups`
+ * array, then to the raw TSV `response`. Returns `null` when nothing parseable
+ * is present (signed out, CLI error, unknown format).
+ */
+export function parseAgyUsageJson(raw: string): AcpUsageSnapshot | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object") return null
+  const top = parsed as Record<string, unknown>
+  const command = top.command as Record<string, unknown> | undefined
+  const data = command?.data as Record<string, unknown> | undefined
+  const rawGroups = Array.isArray(data?.groups)
+    ? (data?.groups as RawUsageGroup[])
+    : Array.isArray(top.groups)
+      ? (top.groups as RawUsageGroup[])
+      : undefined
+  if (rawGroups) {
+    const groups = rawGroups
+      .map(normalizeGroup)
+      .filter((g): g is AcpUsageGroup => g !== null)
+    if (groups.length > 0) {
+      return { fetchedAt: Date.now(), groups }
+    }
+  }
+  const response = typeof top.response === "string" ? top.response : ""
+  const fromText = response ? parseUsageText(response) : []
+  return fromText.length > 0 ? { fetchedAt: Date.now(), groups: fromText } : null
+}
+
+/**
+ * Runs `agy usage --json` for the given account and returns its normalized
+ * quota data. Never throws: a signed-out account, CLI error, or unparseable
+ * output yields `null`.
+ */
+export function fetchAgyUsage(account?: string): Promise<AcpUsageSnapshot | null> {
+  const target = resolveAgyBinaryForAccount(account)
+  return new Promise((resolve) => {
+    execFile(
+      target.command,
+      [...target.prefixArgs, "usage", "--json"],
+      {
+        timeout: AGY_USAGE_TIMEOUT_MS,
+        maxBuffer: AGY_USAGE_MAX_BUFFER,
+        // Same env scrubbing as `agy acp`: sudo keeps its own env_reset, direct
+        // spawns get the OAuth-safe env without stray API keys.
+        env: target.useSudo ? undefined : buildAgySpawnEnv(),
+      },
+      (err, stdout) => {
+        if (err && !stdout) {
+          resolve(null)
+          return
+        }
+        resolve(parseAgyUsageJson(stdout ?? ""))
+      },
+    )
   })
 }
 

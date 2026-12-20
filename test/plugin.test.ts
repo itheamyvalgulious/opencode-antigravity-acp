@@ -5,7 +5,16 @@ import os from "node:os"
 import path from "node:path"
 import { Effect, Stream } from "effect"
 import acpPlugin, { buildModelEntries, modelCostFor } from "../src/index.js"
-import { buildShellEchoCommand, formatAcpStatusLine, paletteOf, shellQuote } from "../tui.ts"
+import {
+  buildShellEchoCommand,
+  formatAcpStatusLine,
+  formatUsageLine,
+  formatUsageResetAt,
+  paletteOf,
+  shellQuote,
+  shortUsageGroupName,
+  usageGroupForModel,
+} from "../tui.ts"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
@@ -14,6 +23,7 @@ import {
   discoverAcpModels,
   getMainUsername,
   mergeCatalogPreservingVariants,
+  parseAgyUsageJson,
   resolveAcpAuthMethod,
   resolveAgymAccount,
   resolveAgyBinary,
@@ -4813,5 +4823,237 @@ describe("tui formatAcpStatusLine & paletteOf", () => {
     const theme = { current: { text: { r: 1, g: 2, b: 3 } } }
     const pal = paletteOf(theme, "dark")
     expect(pal.text).toEqual({ r: 1, g: 2, b: 3 })
+  })
+})
+
+describe("agy usage parsing & sidebar quota formatting", () => {
+  const TSV = [
+    "Gemini Models\tWeekly Limit Remaining\t63%\t2026-12-22T13:22:26Z",
+    "Gemini Models\tFive Hour Limit Remaining\t90%\t2026-12-19T12:16:32Z",
+    "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-22T13:50:44Z",
+    "Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t",
+  ].join("\n")
+
+  const STRUCTURED = JSON.stringify({
+    status: "SUCCESS",
+    response: TSV,
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Gemini group",
+            buckets: [
+              {
+                id: "gemini-weekly",
+                name: "Weekly Limit Remaining",
+                window: "weekly",
+                remaining_fraction: 0.6305,
+                reset_time: "2026-12-22T13:22:26Z",
+              },
+              {
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remaining_fraction: 0.899,
+                reset_time: "2026-12-19T12:16:32Z",
+              },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            description: "Claude/GPT group",
+            buckets: [
+              {
+                id: "3p-weekly",
+                name: "Weekly Limit Remaining",
+                window: "weekly",
+                remaining_fraction: 0,
+                reset_time: "2026-12-22T13:50:44Z",
+              },
+              {
+                id: "3p-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                disabled: true,
+                remaining_fraction: 0,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  })
+
+  test("parses structured command.data.groups", () => {
+    const snap = parseAgyUsageJson(STRUCTURED)
+    expect(snap).not.toBeNull()
+    expect(snap!.groups.map((g) => g.name)).toEqual(["Gemini Models", "Claude and GPT models"])
+    const gemini = snap!.groups[0].buckets
+    expect(gemini.map((b) => b.window)).toEqual(["weekly", "5h"])
+    expect(gemini[0].remainingFraction).toBeCloseTo(0.6305)
+    expect(gemini[0].resetTime).toBe("2026-12-22T13:22:26Z")
+    expect(gemini[0].disabled).toBe(false)
+    const claude5h = snap!.groups[1].buckets[1]
+    expect(claude5h.disabled).toBe(true)
+    expect(claude5h.resetTime).toBeNull()
+  })
+
+  test("accepts a top-level groups array", () => {
+    const raw = JSON.stringify({
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [{ id: "gemini-weekly", remaining_fraction: 0.5 }],
+        },
+      ],
+    })
+    const snap = parseAgyUsageJson(raw)
+    expect(snap?.groups[0].buckets[0].window).toBe("weekly")
+    expect(snap?.groups[0].buckets[0].remainingFraction).toBe(0.5)
+  })
+
+  test("derives the window from the bucket id when JSON omits it", () => {
+    const raw = JSON.stringify({
+      groups: [
+        {
+          name: "Claude and GPT models",
+          buckets: [
+            { id: "3p-5h", remaining_fraction: 0.25 },
+            { id: "3p-weekly", remaining_fraction: 0.75 },
+          ],
+        },
+      ],
+    })
+    const buckets = parseAgyUsageJson(raw)!.groups[0].buckets
+    expect(buckets[0].window).toBe("5h")
+    expect(buckets[1].window).toBe("weekly")
+  })
+
+  test("falls back to the tab-separated response text", () => {
+    const raw = JSON.stringify({ status: "SUCCESS", response: TSV })
+    const snap = parseAgyUsageJson(raw)
+    expect(snap!.groups.map((g) => g.name)).toEqual(["Gemini Models", "Claude and GPT models"])
+    const gemini = snap!.groups[0].buckets
+    expect(gemini[0].window).toBe("weekly")
+    expect(gemini[0].remainingFraction).toBeCloseTo(0.63)
+    expect(gemini[1].window).toBe("5h")
+    expect(gemini[1].remainingFraction).toBeCloseTo(0.9)
+    const claude = snap!.groups[1].buckets
+    expect(claude[1].disabled).toBe(true)
+  })
+
+  test("clamps out-of-range fractions and rejects malformed payloads", () => {
+    const raw = JSON.stringify({
+      groups: [{ name: "G", buckets: [{ id: "g-weekly", remaining_fraction: 1.7 }] }],
+    })
+    expect(parseAgyUsageJson(raw)!.groups[0].buckets[0].remainingFraction).toBe(1)
+    expect(parseAgyUsageJson("not json")).toBeNull()
+    expect(parseAgyUsageJson("{}")).toBeNull()
+    expect(parseAgyUsageJson(JSON.stringify({ status: "SUCCESS", response: "" }))).toBeNull()
+  })
+
+  test("usageGroupForModel picks the pool matching the selected model", () => {
+    const snap = parseAgyUsageJson(STRUCTURED)!
+    expect(usageGroupForModel(snap.groups, "gemini-4-hydrogen-high")?.name).toBe("Gemini Models")
+    expect(usageGroupForModel(snap.groups, "gemini-pro-orchestrator-neon")?.name).toBe("Gemini Models")
+    expect(usageGroupForModel(snap.groups, "claude-opus-5-5")?.name).toBe("Claude and GPT models")
+    expect(usageGroupForModel(snap.groups, "gpt-oss-120b")?.name).toBe("Claude and GPT models")
+    // Unknown pools still show something useful instead of an empty block.
+    expect(usageGroupForModel(snap.groups, "future-model")?.name).toBe("Gemini Models")
+    expect(usageGroupForModel([], "gemini-4")).toBeUndefined()
+  })
+
+  test("shortUsageGroupName compacts agy group names", () => {
+    expect(shortUsageGroupName("Gemini Models")).toBe("Gemini")
+    expect(shortUsageGroupName("Claude and GPT models")).toBe("Claude/GPT")
+    expect(shortUsageGroupName("Something")).toBe("Something")
+  })
+
+  test("formatUsageLine shows remaining percent and reset time", () => {
+    const bucket = {
+      id: "gemini-weekly",
+      window: "weekly",
+      remainingFraction: 0.6305,
+      resetTime: "2026-12-22T13:22:26Z",
+      disabled: false,
+    }
+    const line = formatUsageLine("Gemini Models", bucket)
+    expect(line).toMatch(/^Gemini weekly 63% left · reset \d{4}-\d{2}-\d{2} \d{2}:\d{2}$|^Gemini weekly 63% left · reset \d{2}-\d{2} \d{2}:\d{2}$/)
+    expect(formatUsageLine("Claude and GPT models", bucket)).toContain("Claude/GPT weekly 63% left · reset ")
+  })
+
+  test("formatUsageLine renders disabled windows without a percentage", () => {
+    const line = formatUsageLine(
+      "Claude and GPT models",
+      { id: "3p-5h", window: "5h", remainingFraction: 0, resetTime: null, disabled: true },
+    )
+    expect(line).toBe("Claude/GPT 5h · disabled")
+  })
+
+  test("formatUsageResetAt renders local time and tolerates missing data", () => {
+    expect(formatUsageResetAt(null)).toBeNull()
+    expect(formatUsageResetAt("not-a-date")).toBeNull()
+    const now = Date.parse("2026-12-19T00:00:00Z")
+    expect(formatUsageResetAt("2026-12-22T13:22:26Z", now)).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/)
+    // A reset in a different calendar year carries the year for clarity.
+    const yearEnd = Date.parse("2026-12-31T00:00:00Z")
+    expect(formatUsageResetAt("2027-01-03T09:00:00Z", yearEnd)).toMatch(/^2027-\d{2}-\d{2} \d{2}:\d{2}$/)
+  })
+
+  test("bridge getUsage caches reads and dedupes concurrent fetches", async () => {
+    let calls = 0
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const snapshot = {
+      fetchedAt: 111,
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              window: "weekly",
+              remainingFraction: 0.5,
+              resetTime: null,
+              disabled: false,
+            },
+          ],
+        },
+      ],
+    }
+    const ctx = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      readUsage: async () => {
+        calls += 1
+        await gate
+        return snapshot
+      },
+    })
+    const a = bridge.getUsage()
+    const b = bridge.getUsage()
+    release()
+    const [first, second] = await Promise.all([a, b])
+    expect(calls).toBe(1)
+    expect(first.groups.length).toBe(1)
+    expect(second.groups.length).toBe(1)
+    // Passive and forced reads inside the refresh floor reuse the cache.
+    await bridge.getUsage()
+    await bridge.getUsage({ force: true })
+    expect(calls).toBe(1)
+    await bridge.disposeAll()
+  })
+
+  test("bridge getUsage returns an empty snapshot when the fetch fails", async () => {
+    const ctx = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      readUsage: async () => null,
+    })
+    const snap = await bridge.getUsage()
+    expect(snap).toEqual({ fetchedAt: 0, groups: [] })
+    await bridge.disposeAll()
   })
 })

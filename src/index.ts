@@ -308,6 +308,10 @@ export default Plugin.define({
             yield* ctx.provider.reload()
             return { modelCount: models.length }
           }).pipe(Effect.orDie),
+        getUsage: (input) => {
+          const force = Boolean((input as { force?: boolean } | undefined)?.force)
+          return Effect.promise(() => bridge.getUsage({ force }))
+        },
       })
 
       emitStateUpdated = (sessionID) => {

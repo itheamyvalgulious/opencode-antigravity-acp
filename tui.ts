@@ -16,10 +16,23 @@
 import type { Plugin as TuiPluginNS } from "@opencode/plugin/tui"
 import { createElement, insert, setProp } from "@opentui/solid"
 import { createSignal, onCleanup } from "solid-js"
-import { AcpRpc, type AcpMode, type AcpSessionState } from "./src/rpc.js"
+import {
+  AcpRpc,
+  quotaBucketForModel,
+  type AcpMode,
+  type AcpSessionState,
+  type AcpUsageBucket,
+  type AcpUsageGroup,
+  type AcpUsageSnapshot,
+  type QuotaBucket,
+} from "./src/rpc.js"
 
 const ACP_PROVIDER_ID = "antigravity-acp"
 const REFRESH_DEBOUNCE_MS = 100
+/** Minimum gap between client-driven usage RPCs (the server caches longer). */
+const USAGE_CLIENT_REFRESH_MS = 60_000
+/** Background usage refresh while an ACP model is active. */
+const USAGE_REFRESH_INTERVAL_MS = 5 * 60_000
 /**
  * Backoff for the first successful `getState`. A cold start (or a plugin
  * reload) answers "RPC not registered" until the server half finishes
@@ -155,6 +168,60 @@ export function formatAcpStatusLine(state: AcpSessionState | null, now = Date.no
   const agent = state.agent ?? "none"
   const mode = MODE_LABELS[state.mode] ?? state.mode
   return `ACP · agent: ${agent} · ${mode} · ${statusWord(state, now)}`
+}
+
+// ── Quota usage formatting ────────────────────────────────────────────────
+
+/** "Gemini Models" → "Gemini"; "Claude and GPT models" → "Claude/GPT". */
+export function shortUsageGroupName(name: string): string {
+  return name
+    .replace(/\s+models?$/i, "")
+    .replace(/\s+and\s+/gi, "/")
+    .trim()
+}
+
+const groupMatchesBucket = (name: string, bucket: QuotaBucket): boolean => {
+  const lower = name.toLowerCase()
+  if (bucket === "gemini") return lower.includes("gemini") || lower.includes("orchestrator")
+  if (bucket === "claude-gpt") return lower.includes("claude") || lower.includes("gpt")
+  return true
+}
+
+/** Picks the quota pool that serves `modelID`; falls back to the first group. */
+export function usageGroupForModel(
+  groups: readonly AcpUsageGroup[],
+  modelID: string,
+): AcpUsageGroup | undefined {
+  const bucket = quotaBucketForModel(modelID)
+  return groups.find((g) => groupMatchesBucket(g.name, bucket)) ?? groups[0]
+}
+
+const pad2 = (n: number): string => String(n).padStart(2, "0")
+
+/** Local `MM-DD HH:mm`, or `YYYY-MM-DD HH:mm` across years; null when unknown. */
+export function formatUsageResetAt(resetTime: string | null, now = Date.now()): string | null {
+  if (!resetTime) return null
+  const ms = Date.parse(resetTime)
+  if (!Number.isFinite(ms)) return null
+  const d = new Date(ms)
+  const day = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  return d.getFullYear() === new Date(now).getFullYear() ? day : `${d.getFullYear()}-${day}`
+}
+
+/**
+ * One quota line: `Gemini weekly 63% left · reset 12-22 21:22`. The percentage
+ * is the REMAINING fraction, matching `agy usage`.
+ */
+export function formatUsageLine(
+  groupName: string,
+  bucket: AcpUsageBucket,
+  now = Date.now(),
+): string {
+  const label = `${shortUsageGroupName(groupName)} ${bucket.window}`
+  if (bucket.disabled) return `${label} · disabled`
+  const pct = Math.round(Math.min(1, Math.max(0, bucket.remainingFraction)) * 100)
+  const reset = formatUsageResetAt(bucket.resetTime, now)
+  return `${label} ${pct}% left${reset ? ` · reset ${reset}` : ""}`
 }
 
 // ── Deterministic slash-command output ────────────────────────────────────
@@ -322,6 +389,73 @@ export default {
       const directory = resolveDirectory(sessionID)
       return directory ? { location: { directory } } : undefined
     }
+
+    // ── Quota usage (`agy usage`) ────────────────────────────────────────
+    // The account is manager-wide, so usage is one shared snapshot (not per
+    // session). The server caches it for minutes; these guards keep the client
+    // from issuing a redundant RPC on every sidebar repaint.
+    const [usage, setUsage] = createSignal<AcpUsageSnapshot | null>(null)
+    const [usageLoading, setUsageLoading] = createSignal(false)
+    let usageLoadedAt = 0
+    let usageAccount = ""
+    let usageInFlight = false
+    let usageSeq = 0
+
+    /** True when the model the prompt is currently on belongs to the ACP provider. */
+    const isAcpModel = (sessionID: string): boolean => {
+      const current = context.ui.model.current()
+      if (current) return current.providerID === ACP_PROVIDER_ID
+      return Boolean(sessionID && context.data?.session?.get?.(sessionID)?.model?.providerID === ACP_PROVIDER_ID)
+    }
+
+    const currentModelID = (sessionID: string): string =>
+      context.ui.model.current()?.modelID ??
+      (sessionID ? context.data?.session?.get?.(sessionID)?.model?.id : undefined) ??
+      ""
+
+    const ensureUsage = (account: string, force = false) => {
+      if (!alive) return
+      const accountChanged = usageAccount !== account
+      if (
+        !force &&
+        !accountChanged &&
+        usageLoadedAt > 0 &&
+        Date.now() - usageLoadedAt < USAGE_CLIENT_REFRESH_MS
+      ) {
+        return
+      }
+      if (usageInFlight) return
+      usageInFlight = true
+      setUsageLoading(true)
+      const seq = ++usageSeq
+      void rpc
+        .getUsage({ force }, rpcOptions(currentSessionID()))
+        .then((next) => {
+          if (!alive || seq !== usageSeq) return
+          usageLoadedAt = Date.now()
+          usageAccount = account
+          setUsage(next as AcpUsageSnapshot)
+          setUsageLoading(false)
+        })
+        .catch(() => {
+          if (!alive || seq !== usageSeq) return
+          // Keep the last snapshot; the failure state surfaces as "unavailable"
+          // only when there is nothing to show.
+          usageLoadedAt = Date.now()
+          usageAccount = account
+          setUsageLoading(false)
+        })
+        .finally(() => {
+          if (seq === usageSeq) usageInFlight = false
+        })
+    }
+
+    // Quota moves slowly but does move: refresh in the background while an ACP
+    // model is on screen, even if no session event fires for a long time.
+    const usageTimer = setInterval(() => {
+      if (!alive || !isAcpModel(currentSessionID())) return
+      ensureUsage(usageAccount, true)
+    }, USAGE_REFRESH_INTERVAL_MS)
 
     const emitShellMessage = async (sessionID: string, body: string) => {
       const shell = (context.client as unknown as {
@@ -528,12 +662,34 @@ export default {
           const pal = livePalette()
           const agent = state ? (state.agent ?? "none") : "…"
           const mode = state ? MODE_LABELS[state.mode] : "Auto"
-          return box({ width: "100%", overflow: "hidden", flexDirection: "column" }, [
+          const rows: ElementChild[] = [
             text({ fg: pal.text, bold: true }, ["Antigravity ACP"]),
             text({ fg: pal.textMuted }, [
               `  agent: ${agent} · ${mode} · ${statusWord(state, Date.now())}`,
             ]),
-          ])
+          ]
+          // Quota is only meaningful for the model actually selected: show the
+          // pool this model draws from (weekly + 5-hour windows and reset times).
+          if (isAcpModel(props.sessionID)) {
+            const account = state?.account ?? ""
+            ensureUsage(account, usageAccount !== account && usageAccount !== "")
+            const snapshot = usage()
+            const group = snapshot
+              ? usageGroupForModel(snapshot.groups, currentModelID(props.sessionID))
+              : undefined
+            if (group) {
+              for (const bucket of group.buckets) {
+                rows.push(
+                  text({ fg: pal.textMuted }, [`  ${formatUsageLine(group.name, bucket)}`]),
+                )
+              }
+            } else if (usageLoading()) {
+              rows.push(text({ fg: pal.textMuted }, ["  usage: loading…"]))
+            } else {
+              rows.push(text({ fg: pal.textMuted }, ["  usage unavailable"]))
+            }
+          }
+          return box({ width: "100%", overflow: "hidden", flexDirection: "column" }, rows)
         },
       ])
 
@@ -559,6 +715,7 @@ export default {
 
     const cleanup = () => {
       alive = false
+      clearInterval(usageTimer)
       for (const timer of timers.values()) clearTimeout(timer)
       timers.clear()
       for (const timer of retryTimers.values()) clearTimeout(timer)
