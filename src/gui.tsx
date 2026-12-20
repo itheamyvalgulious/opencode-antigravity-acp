@@ -1054,34 +1054,51 @@ export default Plugin.define({
         section: "model",
         slash: { name: "agy-agent", arguments: true },
         run: async (arg) => {
+          // No session yet (home / new-conversation screen): the choice lands on
+          // the manager-wide default, so the first message of the next
+          // conversation can already start with the chosen agent (or "none").
           const target = currentSessionTarget()
-          if (!target) return
           const trimmed = (arg ?? "").trim()
           try {
             if (!trimmed) {
               const state = await getRpc().getState(
-                { sessionID: target.sessionID },
-                buildOpts(target.directory),
+                { sessionID: target?.sessionID ?? "" },
+                buildOpts(target?.directory),
               )
               const current = state.agent ?? "none (no --agent flag)"
               const available = [...(state.availableAgents ?? []), "none"].join(", ")
               ctx.toast.show({
-                title: `Antigravity agent: ${current}`,
-                description: `Available: ${available}. Use /agy-agent <name|none>.`,
+                title: target
+                  ? `Antigravity agent: ${current}`
+                  : `Antigravity ACP default agent: ${current}`,
+                description: target
+                  ? `Available: ${available}. Use /agy-agent <name|none>.`
+                  : `Default for new conversations: ${current}. Available: ${available}.`,
               })
               return
             }
-            const gen = nextGen(target.sessionID)
-            const next = await getRpc().setAgent(
-              { sessionID: target.sessionID, agent: trimmed },
-              buildOpts(target.directory),
-            )
-            updateSessionState(target.sessionID, next, gen)
+            if (target) {
+              const gen = nextGen(target.sessionID)
+              const next = await getRpc().setAgent(
+                { sessionID: target.sessionID, agent: trimmed },
+                buildOpts(target.directory),
+              )
+              updateSessionState(target.sessionID, next, gen)
+              ctx.toast.show({
+                title: "Antigravity agent switched",
+                description: next.agent
+                  ? `Now using ${next.agent}`
+                  : "Using agy's default (no --agent flag)",
+                variant: "success",
+              })
+              return
+            }
+            const next = await getRpc().setAgent({ agent: trimmed }, buildOpts())
             ctx.toast.show({
-              title: "Antigravity agent switched",
+              title: "Antigravity default agent set",
               description: next.agent
-                ? `Now using ${next.agent}`
-                : "Using agy's default (no --agent flag)",
+                ? `New conversations now use ${next.agent}`
+                : "New conversations now use agy's default (no --agent flag)",
               variant: "success",
             })
           } catch (err) {

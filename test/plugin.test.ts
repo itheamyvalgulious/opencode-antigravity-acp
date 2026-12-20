@@ -3960,6 +3960,33 @@ describe("SessionBridgeManager account & agent selection", () => {
     })
   })
 
+  test("setAgent without a session sets the default so a new conversation's first turn can use none", async () => {
+    await withFakeAgy(["director", "reviewer"], async () => {
+      const ctx = makeMockCtx()
+      const optionsSeen: any[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: (options) => {
+          optionsSeen.push(options)
+          return makeFakeProc()
+        },
+      })
+
+      // No session context (home / new-conversation screen): the choice lands
+      // on the manager-wide default instead of a per-session override.
+      const st = await bridge.setAgent("None")
+      expect(st.agent).toBeNull()
+      expect((ctx as any).__store.get("antigravity-acp:agent:v1")).toBe("none")
+
+      // A session created afterwards inherits the default, so its very first
+      // turn spawns without `--agent`.
+      await bridge.warmSession("ses-new-first")
+      await waitFor(() => optionsSeen.length > 0)
+      expect(optionsSeen[0].agent).toBeUndefined()
+
+      await bridge.disposeAll()
+    })
+  })
+
   test("setAgent rejects an unknown agent and keeps the previous one", async () => {
     await withFakeAgy(["director", "reviewer"], async () => {
       const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")

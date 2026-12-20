@@ -461,7 +461,9 @@ export default {
       const shell = (context.client as unknown as {
         session?: { shell?: (input: { sessionID: string; command: string }) => Promise<unknown> }
       }).session?.shell
-      if (typeof shell === "function") {
+      // The home/new-conversation screen has no session yet; there is no
+      // transcript to write into, so fall through to a toast instead.
+      if (sessionID && typeof shell === "function") {
         try {
           await shell({ sessionID, command: buildShellEchoCommand(body) })
           return
@@ -486,37 +488,39 @@ export default {
     }
 
     const runAgentCommand = async (raw: string) => {
+      // `""` means the home / new-conversation screen: no session exists yet,
+      // so the choice lands on the manager-wide default (which is exactly what
+      // the soon-to-be-created session will spawn with, including agent "none"
+      // for its very first turn).
       const sessionID = currentSessionID()
-      if (!sessionID) {
-        context.ui.toast.show({
-          title: "Antigravity ACP",
-          message: "Open a session to view or switch the ACP agent.",
-          variant: "warning",
-        })
-        return
-      }
       const arg = raw.trim()
+      const options = rpcOptions(sessionID)
       try {
         if (!arg) {
-          const state = (await rpc.getState({ sessionID }, rpcOptions(sessionID))) as AcpSessionState
+          const state = (await rpc.getState({ sessionID }, options)) as AcpSessionState
           refresh(sessionID)
           const current = state.agent ?? "none (no --agent flag)"
           const available = [...(state.availableAgents ?? []), "none"].join(", ")
+          const head = sessionID
+            ? `Current Antigravity ACP agent (this session): ${current}`
+            : `Antigravity ACP default agent for new conversations: ${current}`
           await emitShellMessage(
             sessionID,
-            `Current Antigravity ACP agent: ${current}\nAvailable: ${available}\nSwitch with /acp-agent <name|none> or /agy-agent <name|none>.`,
+            `${head}\nAvailable: ${available}\nSwitch with /acp-agent <name|none> or /agy-agent <name|none>.`,
           )
           return
         }
         const next = (await rpc.setAgent(
-          { sessionID, agent: arg },
-          rpcOptions(sessionID),
+          sessionID ? { sessionID, agent: arg } : { agent: arg },
+          options,
         )) as AcpSessionState
         refresh(sessionID)
         const applied = next.agent ?? "none (no --agent flag)"
         await emitShellMessage(
           sessionID,
-          `Switched Antigravity ACP agent to ${applied}. agy restarts on the next turn and resumes the session.`,
+          sessionID
+            ? `Switched Antigravity ACP agent to ${applied}. agy restarts on the next turn and resumes the session.`
+            : `Antigravity ACP default agent for new conversations set to ${applied}. The next conversation starts with it unless a session picks its own agent.`,
         )
       } catch (err) {
         context.ui.toast.show({
@@ -529,19 +533,14 @@ export default {
     }
 
     const runAccountCommand = async (raw: string) => {
+      // Accounts are manager-wide, so this works from the home screen too
+      // (before any session exists).
       const sessionID = currentSessionID()
-      if (!sessionID) {
-        context.ui.toast.show({
-          title: "Antigravity ACP",
-          message: "Open a session to view or switch the ACP account.",
-          variant: "warning",
-        })
-        return
-      }
       const arg = raw.trim()
+      const options = rpcOptions(sessionID)
       try {
         if (!arg) {
-          const state = (await rpc.getState({ sessionID }, rpcOptions(sessionID))) as AcpSessionState
+          const state = (await rpc.getState({ sessionID }, options)) as AcpSessionState
           refresh(sessionID)
           await emitShellMessage(
             sessionID,
@@ -550,13 +549,15 @@ export default {
           return
         }
         const next = (await rpc.setAccount(
-          { sessionID, account: arg },
-          rpcOptions(sessionID),
+          sessionID ? { sessionID, account: arg } : { account: arg },
+          options,
         )) as AcpSessionState
         refresh(sessionID)
         await emitShellMessage(
           sessionID,
-          `Switched Antigravity ACP account to ${next.account}. Session reset so the next turn uses it.`,
+          sessionID
+            ? `Switched Antigravity ACP account to ${next.account}. Session reset so the next turn uses it.`
+            : `Switched Antigravity ACP account to ${next.account}. Live sessions were reset so their next turn uses it.`,
         )
       } catch (err) {
         context.ui.toast.show({
